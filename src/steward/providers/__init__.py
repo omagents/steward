@@ -17,15 +17,19 @@ from steward.providers.registry import (
 )
 from steward.providers.github import GitHubProvider
 from steward.providers.gitea import GiteaProvider
+from steward.providers.gitlab import GitLabProvider
 
 if "github" not in PROVIDER_FACTORIES:
     register_provider("github", GitHubProvider)
 if "gitea" not in PROVIDER_FACTORIES:
     register_provider("gitea", GiteaProvider)
+if "gitlab" not in PROVIDER_FACTORIES:
+    register_provider("gitlab", GitLabProvider)
 
 __all__ = [
     "GiteaProvider",
     "GitHubProvider",
+    "GitLabProvider",
     "HttpxClient",
     "PROVIDER_FACTORIES",
     "ProviderAuthError",
