@@ -1,0 +1,107 @@
+# Steward
+
+[English](README.md) | [简体中文](README.zh-cn.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | [Türkçe](README.tr.md)
+
+Steward, kendi kendine barındırılan çoklu depo bakım ajanıdır. Tek bir makinede dağıtın; GitHub, Gitea ve GitLab için URL, tür, token ve depo izin listesini yapılandırın; şunları otomatik olarak yapar:
+
+- Issue → dal + Draft PR/MR
+- Otomatik issue yanıtı / triage (`steward:reply` etiketi)
+- Platform CI hatası → CI günlüklerini oku → Pi düzeltmesi → aynı dala push (sınırlı deneme)
+- Platform CI tamamen yeşil → Ready for review durumuna geçir
+- PR/MR incelemesi (yapılandırılmış findings + verdict; insan approve/merge işleminin yerini almaz; yalnızca güvenilir yazar/dallar, fork'lar hariç)
+- Güvenlik güncellemeleri (Renovate, Dependabot, patchbot vb. ile birlikte)
+- Dönemsel küçük refactor / anti-slop temizliği (ddslop vb.)
+- Retro öğrenimi ve prompts/docs için kendini geliştirme önerileri (değerlendirme kapılarıyla; bellek insan onayı gerektirir)
+
+**Önemli ilke: Steward depo CI'sını kendisi entegre etmez veya çalıştırmaz.** Yalnızca dal push eder ve Draft PR açar. CI tamamen git platformunun yerel mekanizmasıyla (GitHub Actions, GitLab CI, Gitea Actions) çalışır; Steward platform API'leri üzerinden yalnızca check/pipeline sonuçlarını ve hata günlüklerini okur.
+
+## Belgeler
+
+- Web sitesi genel bakış: <https://omagents.github.io/topics/tr-steward/>
+- Tasarım belirtimi: `docs/specs/2026-12-27-steward-design.md`
+- Uygulama planı: `docs/plans/2026-12-27-steward-implementation.md`
+- Dağıtım kılavuzu: `docs/runbooks/deployment.md`
+- Depo katılım kontrol listesi: `docs/runbooks/onboarding-repo.md`
+- openstor pilotu: `docs/runbooks/pilot-openstor.md`
+- drycc ön koşulları ve yerel dağıtım: `docs/runbooks/drycc-local.md`
+- Retro / kendini geliştirme: `docs/runbooks/retro-and-evolution.md`
+
+## En küçük yapılandırma örneği
+
+```yaml
+version: 1
+server:
+  state_dir: ~/.local/state/steward
+  poll_interval_seconds: 60
+
+storage:
+  backend: sqlite              # sqlite (varsayılan) veya postgres
+  sqlite_path: ~/.local/state/steward/state.db
+  postgres_dsn: env:STEWARD_DATABASE_URL   # backend=postgres olduğunda kullanılır
+
+providers:
+  - name: github
+    type: github
+    url: https://github.com
+    auth_type: token               # genel depolar fine-grained PAT kullanabilir; özel depolar github_app (önerilir) veya özel bot classic PAT gerektirir
+    token: env:STEWARD_GITHUB_TOKEN
+  - name: gitea
+    type: gitea
+    url: https://gitea.example.com
+    token: env:STEWARD_GITEA_TOKEN
+    wip_prefixes: ["WIP: ", "[WIP] "]  # sunucu tarafı WORK_IN_PROGRESS_PREFIXES ile eşleşmeli
+  - name: gitlab
+    type: gitlab
+    url: https://gitlab.example.com
+    token: env:STEWARD_GITLAB_TOKEN
+
+agent:
+  runtime: pi-rpc
+  sandbox: podman        # tüm draft-pr yazmaları sandbox gerektirir; process yalnızca observe/test içindir
+  image: <pinned-image-digest>
+  provider: openai
+  api_protocol: openai-responses  # veya openai-completions / anthropic-messages
+  model: gpt-5.4
+  model_proxy_url: http://127.0.0.1:18765  # konteyner içi forwarder kökü; /v1 sağlayıcı yolu tarafından bir kez eklenir
+  # Tek socket ayarı aşağıdaki egress_proxy.socket_path'tir (ayrı proxy_socket yok)
+  proxy_token_ttl_seconds: 3600  # worker yalnızca kısa ömürlü proxy token alır, gerçek model anahtarını almaz
+  timeout_seconds: 3600
+
+egress_proxy:
+  socket_path: ~/.local/state/steward/run/egress.sock  # daemon oluşturur; üst dizin 0750, socket 0660, eşlenen konteyner UID/GID'ye verilir (podman unshare veya setfacl)
+  model_upstream_url: https://api.openai.com  # yalnızca origin, /v1 tekrarlanmaz
+  model_upstream_token: env:STEWARD_MODEL_API_KEY
+  model_auth_header: Authorization
+  max_requests_per_task: 100
+  max_total_tokens_per_task: 500000
+  model_allowed_methods_paths:
+    - [POST, /v1/chat/completions]
+    - [POST, /v1/responses]
+    - [POST, /v1/messages]
+  osv_upstream_url: https://api.osv.dev
+  osv_proxy_prefix: /osv
+  osv_allowed_methods_paths:
+    - [POST, /v1/query]
+    - [POST, /v1/querybatch]
+    - [GET, /v1/vulns/*]
+  allowed_routes: [model, osv]  # yalnızca çıkarım ve OSV; çıkarım dışı uç noktalar reddedilir
+
+repos:
+  - url: https://github.com/openstor/openstor
+    provider: github
+    language: go
+    mode: draft-pr        # önce observe ile izleyin, sonra draft-pr
+    required_checks: [test]       # draft-pr varsayılan olarak boş olmayan required_checks ister
+    approval_gated_checks: []     # insan onayı gerektiren dağıtım/secret job adları (required_checks ile çakışmamalı)
+    review: true          # varsayılan false; yalnızca steward dalları ve allowed_authors için fork olmayan PR'lar
+    allowed_authors: [duanhongyi]
+    janitor: false
+```
+
+## Proje durumu ve uygulama
+
+Depoda şu anda onaylanmış tasarım belirtimi, uygulama planı ve kılavuzlar bulunmaktadır; çalışma zamanı kodu henüz uygulanmamıştır. Uygulama `docs/plans/2026-12-27-steward-implementation.md` içindeki **Task 1**'den başlar. Dağıtım adımları `docs/runbooks/deployment.md` içindedir.
+
+## Lisans
+
+MIT — bkz. [LICENSE](LICENSE).

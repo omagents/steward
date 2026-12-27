@@ -1,0 +1,15 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+
+- Initial repository policy and documentation set: `AGENTS.md`, five-language README files, `CONTRIBUTING.md`, `SECURITY.md`, `ROADMAP.md`, issue/PR templates, and code of conduct.
+- Approved Steward design spec, implementation plan, and deployment/onboarding/pilot/drycc/retro runbooks.
+- Initial Steward overview page on the OmAgents documentation website in English, Simplified Chinese, Japanese, Korean, and Turkish.
+- Steward repository links in the OmAgents organization profile and documentation ownership guides.
