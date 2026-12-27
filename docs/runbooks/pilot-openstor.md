@@ -113,3 +113,32 @@ steward doctor --config ~/.config/steward/config.yaml
 - 仓库改回 `mode: observe` 或从 `repos` 移除并重启；
 - 在途 issue/PR 加 `steward:needs-human` 或 `steward:skip`；
 - 停止 Steward service；轮换 token。
+
+## 8. 启用 `draft-pr` 前的 go/no-go 清单
+
+在把任何试点仓库从 `observe` 切到 `draft-pr` 之前，必须在部署机上逐项执行并保存输出：
+
+```bash
+# 1. 配置与 schema 预检（只读 doctor 不得执行 DDL；先迁移再用 writer=False 医生检查）
+steward validate-config --config config/steward.yaml
+steward db migrate --config config/steward.yaml
+steward doctor --config config/steward.yaml
+
+# 2. 完整单元/契约/对抗验收套件（必须全绿）
+pytest -q
+
+# 3. 真实 git + podman 沙箱集成测试（必须全绿，记录镜像 digest 与 pi --version）
+STEWARD_RUN_SANDBOX_TESTS=1 \
+STEWARD_TEST_WORKER_IMAGE=<pinned-image@sha256:...> \
+pytest tests/integration/test_real_git_podman.py -q
+
+# 4. 记录 provider 版本与能力（GHES 需记录实际 GraphQL 端点 `{url}/api/graphql` 兼容性、
+#    GitHub Actions workflow 默认权限 read、GitLab protected tags/CI_JOB_TOKEN 范围、Gitea 版本与 wip_prefixes）
+steward doctor --config config/steward.yaml
+```
+
+必须满足的输出证据：
+- `steward doctor` 对所有仓库 `probe_repo_capabilities` 通过；GitHub `check-runs`、commit statuses、actions logs、workflow 权限检查无 error（权限端点 403/404 允许显示明确的人工核查 warning）；Pi CLI 隔离参数校验通过；模型代理 smoke socket 通过。
+- `pytest -q` 中对抗套件 `tests/test_adversarial.py` 全绿，无真实 provider 写操作。
+- 真实 podman 集成测试通过：`--network=none`、只读提取容器 C2、无 host hook/fsmonitor 执行、无 secrets 泄漏。
+- 若任一对抗测试或 doctor 检查失败：**禁止将仓库切换为 `draft-pr`**；保持 `observe` 或修复后重跑。需要紧急回滚时，将仓库改回 `mode: observe` 并重启 daemon；observe 只做 API 读取，不克隆仓库、不运行 Pi/patchbot/ddslop；必要时停止 daemon 后再用显式人工流程处理已生成 ticket。
