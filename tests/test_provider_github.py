@@ -721,3 +721,63 @@ def test_graphql_ready_draft_endpoints_and_errors():
     router3.add("POST", "/graphql", {"errors": [{"message": "nope"}]})
     with pytest.raises(ProviderError):
         make_provider(router3).mark_ready_for_review(repo_ref(), 1)
+
+
+def test_graphql_truncated_history_is_unexplained_even_with_matching_edit():
+    router = Router()
+    router.add("POST", "/graphql", lambda req: httpx.Response(200, json={
+        "data": {"repository": {"issue": {
+            "updatedAt": "2026-01-03T00:00:00Z",
+            "lastEditedAt": "2026-01-02T00:00:00Z",
+            "userContentEdits": {
+                "pageInfo": {"hasPreviousPage": True},
+                "nodes": [{"editedAt": "2026-01-02T00:00:00Z", "editor": {"login": "bob"}}],
+            },
+        }}}
+    }))
+    router.add("GET", "/repos/o/r/issues/7/events", [])
+    prov = make_provider(router).get_issue_edit_provenance(repo_ref(), 7, since="2026-01-01T00:00:00Z")
+    assert prov.unexplained_update is True
+
+
+def test_github_app_check_auth_uses_jwt_for_app_endpoint(monkeypatch):
+    router = Router()
+    seen = {}
+
+    def mint(req):
+        return httpx.Response(201, json={"token": "ghs_installation_token", "expires_at": "2099-01-01T00:00:00Z"})
+
+    def app(req):
+        seen["app_auth"] = req.headers.get("Authorization")
+        return httpx.Response(200, json={"slug": "steward-app"})
+
+    router.add("POST", lambda r: r.url.path.endswith("/access_tokens"), mint)
+    router.add("GET", "/app", app)
+    client = HttpxClient(base_url="https://api.github.com", transport=httpx.MockTransport(router.handler))
+    provider = GitHubProvider(
+        name="github", url="https://github.com", token=None, client=client,
+        app_id=1, installation_id=2, private_key="private-key",
+    )
+    monkeypatch.setattr(provider, "_create_app_jwt", lambda: "app-jwt")
+    assert provider.check_auth().login == "steward-app[bot]"
+    assert seen["app_auth"] == "Bearer app-jwt"
+
+
+def test_commit_statuses_paginate_and_verify_total_count():
+    router = Router()
+    router.add("GET", lambda r: "/check-runs" in r.url.path, {"total_count": 0, "check_runs": []})
+
+    def status(req):
+        if req.url.params.get("page") == "2":
+            return httpx.Response(200, json={"state": "failure", "total_count": 2, "statuses": [
+                {"id": 2, "context": "required", "state": "failure"}
+            ]})
+        return httpx.Response(200, json={"state": "success", "total_count": 2, "statuses": [
+            {"id": 1, "context": "other", "state": "success"}
+        ]}, headers={"Link": '<https://api.github.com/repos/o/r/commits/sha/status?page=2>; rel="next"'})
+
+    router.add("GET", lambda r: r.url.path.endswith("/status"), status)
+    cs = make_provider(router).list_checks(repo_ref(), "sha", required_checks=["required"])
+    assert cs.complete is True
+    assert cs.overall_bucket == "fail"
+    assert any(c.name == "required" and c.bucket == "fail" for c in cs.checks)

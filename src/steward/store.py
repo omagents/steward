@@ -640,12 +640,74 @@ class Store:
             existing = self._fetch_ticket(conn, candidate.work_key)
             if existing is not None:
                 return self._claim_existing(conn, existing, candidate, now)
-            if candidate.cr_number is not None:
-                current_gen = self._current_generation(
-                    conn, candidate.repo_key, "cr", str(candidate.cr_number)
+
+            # Serialize every new claim against the logical reset watermark.
+            # SQLite's write transaction is BEGIN IMMEDIATE; PostgreSQL also
+            # locks the resets row explicitly with FOR UPDATE.
+            target_kind = "cr" if candidate.cr_number is not None else candidate.kind
+            target_id = (
+                str(candidate.cr_number)
+                if candidate.cr_number is not None
+                else str(candidate.number or candidate.work_key)
+            )
+            if self.dialect == "postgres":
+                conn.execute(
+                    text(
+                        "INSERT INTO resets(repo_key, kind, target_id, generation, created_at) "
+                        "VALUES (:repo_key, :kind, :target_id, 0, :created_at) "
+                        "ON CONFLICT (repo_key, kind, target_id) DO NOTHING"
+                    ),
+                    {
+                        "repo_key": candidate.repo_key,
+                        "kind": target_kind,
+                        "target_id": target_id,
+                        "created_at": now,
+                    },
                 )
-                if current_gen > 0:
-                    candidate = replace(candidate, cr_reset_generation=current_gen)
+                row = conn.execute(
+                    text(
+                        "SELECT generation FROM resets WHERE repo_key = :repo_key "
+                        "AND kind = :kind AND target_id = :target_id FOR UPDATE"
+                    ),
+                    {"repo_key": candidate.repo_key, "kind": target_kind, "target_id": target_id},
+                ).fetchone()
+                current_gen = int(row[0]) if row else 0
+            else:
+                current_gen = self._current_generation(
+                    conn, candidate.repo_key, target_kind, target_id
+                )
+            if candidate.cr_number is not None:
+                if candidate.cr_reset_generation not in {0, current_gen}:
+                    return ClaimResult("duplicate", existing)
+                candidate = replace(candidate, cr_reset_generation=current_gen)
+            elif candidate.reset_generation != current_gen:
+                return ClaimResult("duplicate", existing)
+
+            if candidate.status == "queued" and candidate.cr_number is not None:
+                if candidate.kind in {"ci-fix", "ready", "review"} and candidate.source_branch.startswith("steward/"):
+                    last = self.get_last_published_ticket(
+                        candidate.repo_key, candidate.cr_number, candidate.source_branch
+                    )
+                    if last is None or last.published_head_sha != candidate.head_sha:
+                        return ClaimResult("duplicate", existing)
+                if candidate.kind == "ci-fix":
+                    active = conn.execute(
+                        text(
+                            "SELECT 1 FROM tickets WHERE repo_key = :repo_key AND cr_number = :cr_number "
+                            "AND cr_reset_generation = :generation AND work_key != :work_key "
+                            "AND status IN ('queued', 'running', 'waiting_ci', 'retry_wait', 'interrupted') "
+                            "AND (kind IN ('ci-fix', 'ready', 'review') OR tracking_only = :true) LIMIT 1"
+                        ),
+                        {
+                            "repo_key": candidate.repo_key,
+                            "cr_number": candidate.cr_number,
+                            "generation": current_gen,
+                            "work_key": candidate.work_key,
+                            "true": self._b(True),
+                        },
+                    ).fetchone()
+                    if active is not None:
+                        return ClaimResult("duplicate", existing)
             inserted = self._insert_ticket(conn, candidate)
             return ClaimResult("claimed", inserted)
 
@@ -684,6 +746,45 @@ class Store:
         with self._read() as conn:
             return self._fetch_ticket(conn, work_key)
 
+    def _supersede_cr_siblings(
+        self,
+        conn: Any,
+        *,
+        repo_key: str,
+        cr_number: int | None,
+        work_key: str,
+        new_status: str,
+        include_review_on_done: bool = False,
+    ) -> None:
+        if cr_number is None:
+            return
+        if new_status in {"needs_human", "superseded", "failed"}:
+            kinds = ("ready", "review")
+        elif new_status == "done" and include_review_on_done:
+            kinds = ("ready", "review")
+        elif new_status == "done":
+            # Open non-draft completion only blocks further ready attempts;
+            # same-head review remains eligible.
+            kinds = ("ready",)
+        else:
+            return
+        conn.execute(
+            text(
+                "UPDATE tickets SET status = 'superseded', updated_at = :now "
+                "WHERE repo_key = :repo_key AND cr_number = :cr_number "
+                "AND work_key != :work_key AND kind IN (:k0, :k1) "
+                "AND status IN ('queued', 'retry_wait')"
+            ),
+            {
+                "now": utcnow(),
+                "repo_key": repo_key,
+                "cr_number": cr_number,
+                "work_key": work_key,
+                "k0": kinds[0],
+                "k1": kinds[1] if len(kinds) > 1 else kinds[0],
+            },
+        )
+
     def update(self, ticket: Ticket) -> Ticket | None:
         self._require_ready()
         now = utcnow()
@@ -702,9 +803,22 @@ class Store:
             )
             params = {column: values[column] for column in _TICKET_COLUMNS}
             conn.execute(text(f"UPDATE tickets SET {assignments} WHERE work_key = :work_key"), params)
+            self._supersede_cr_siblings(
+                conn,
+                repo_key=updated.repo_key,
+                cr_number=updated.cr_number,
+                work_key=updated.work_key,
+                new_status=updated.status,
+            )
             return self._fetch_ticket(conn, ticket.work_key)
 
-    def update_cas(self, ticket: Ticket, expected_status: str) -> Ticket | None:
+    def update_cas(
+        self,
+        ticket: Ticket,
+        expected_status: str,
+        *,
+        supersede_review_on_done: bool = False,
+    ) -> Ticket | None:
         """Compare-and-set update conditional on the current status."""
         self._require_ready()
         now = utcnow()
@@ -734,6 +848,14 @@ class Store:
             )
             if result.rowcount != 1:
                 return None
+            self._supersede_cr_siblings(
+                conn,
+                repo_key=ticket.repo_key,
+                cr_number=ticket.cr_number,
+                work_key=ticket.work_key,
+                new_status=ticket.status,
+                include_review_on_done=supersede_review_on_done,
+            )
             return self._fetch_ticket(conn, ticket.work_key)
 
     def list_tickets(
@@ -1559,7 +1681,11 @@ def create_store(config: Any, *, writer: bool = False) -> Store:
     if storage.backend == "postgres":
         if not storage.postgres_dsn:
             raise StoreMigrationError("postgres backend requires postgres_dsn")
-        return PostgresStore(storage.postgres_dsn, writer=writer)
+        store = PostgresStore(storage.postgres_dsn, writer=writer)
+        if writer and not store.acquire_writer_lock():
+            store.close()
+            raise StoreMigrationError("another PostgreSQL writer holds the advisory lock")
+        return store
     raise StoreMigrationError(f"unsupported storage backend: {storage.backend}")
 
 

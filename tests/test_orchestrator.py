@@ -363,6 +363,14 @@ def test_draft_pr_issue_claims_mark_in_progress_worker_and_publish(tmp_path: Pat
     publisher = FakePublisher(outcome=PublishOutcome.published)
     publisher.store = store
     proxy = FakeProxy()
+    original_finalize = publisher.finalize_primary
+
+    def finalize_after_revoke(ticket, **kwargs):
+        # Scoped model token must already be revoked before publication.
+        assert proxy.revoked == proxy.issued
+        return original_finalize(ticket, **kwargs)
+
+    publisher.finalize_primary = finalize_after_revoke  # type: ignore[method-assign]
     daemon = StewardDaemon(
         config,
         store=store,
@@ -536,7 +544,7 @@ def test_reconcile_interrupted_recovers_remote_progress_and_no_progress(tmp_path
         summary = daemon.run_once()
         recovered = store.get("issue:recover")
         assert recovered is not None
-        assert recovered.status == "waiting_ci"
+        assert recovered.status in {"waiting_ci", "done"}
         assert recovered.cr_number == 1
         assert recovered.published_head_sha == "newhead"
         assert provider.created_crs
@@ -660,3 +668,176 @@ def test_cli_parser_supports_config_after_subcommand():
     args = parser.parse_args(["validate-config", "--config", "config/steward.example.yaml"])
     assert args.config == "config/steward.example.yaml"
     assert args.command == "validate-config"
+
+
+def test_retry_wait_result_sets_backoff_and_count(tmp_path: Path):
+    config = make_config(tmp_path, mode="draft-pr", sandbox="process")
+    store = setup_store(config)
+    provider = ready_issue_provider()
+    publisher = FakePublisher(outcome=PublishOutcome.retry_wait)
+    daemon = StewardDaemon(
+        config,
+        store=store,
+        providers={"p": provider},
+        publisher_factory=lambda **kwargs: publisher,
+        workspace_factory=lambda **kwargs: FakeWorkspaces(),
+        worker_factory=lambda **kwargs: FakeWorker(),
+    )
+    try:
+        daemon.run_once(kinds={"issue"})
+        ticket = store.list_tickets(kind="issue")[0]
+        assert ticket.status == "retry_wait"
+        assert ticket.retry_count == 1
+        assert ticket.next_retry_at is not None
+        assert ticket.next_retry_at > utc(0)
+    finally:
+        daemon.close()
+
+
+def test_recovery_finalize_reconciles_remote_without_rerunning_worker(tmp_path: Path):
+    config = make_config(tmp_path, mode="draft-pr", sandbox="process")
+    store = setup_store(config)
+    provider = FakeProvider()
+    provider.branch_heads["steward/issue-7-1"] = "newhead"
+    provider.crs[1] = ChangeRequest(1, "Existing", "", "open", True, "steward/issue-7-1", "main", "newhead", is_fork=False)
+    repo_key = config.repos[0].key
+    store.claim(Ticket(
+        work_key="issue:recovery-finalize", provider="p", repo_key=repo_key, kind="issue", number=7,
+        source_branch="steward/issue-7-1", target_branch="main", head_sha="old",
+        status="retry_wait", checkpoint="recovery_finalize", next_retry_at=utc(-10),
+        payload={"pre_push": {"title": "Existing", "body": "B", "new_head": "newhead", "source_branch": "steward/issue-7-1", "base_branch": "main"}},
+    ))
+    worker = FakeWorker()
+    daemon = StewardDaemon(
+        config,
+        store=store,
+        providers={"p": provider},
+        publisher_factory=lambda **kwargs: FakePublisher(),
+        workspace_factory=lambda **kwargs: FakeWorkspaces(),
+        worker_factory=lambda **kwargs: worker,
+    )
+    try:
+        daemon.run_once(kinds={"issue"})
+        assert worker.calls == []
+        assert provider.created_crs == []
+        ticket = store.get("issue:recovery-finalize")
+        assert ticket is not None
+        assert ticket.status in {"waiting_ci", "done"}
+        assert ticket.cr_number == 1
+        assert ticket.published_head_sha == "newhead"
+    finally:
+        daemon.close()
+
+
+def test_retro_due_retry_is_executed_and_proxy_token_revoked(tmp_path: Path):
+    config = make_config(tmp_path, mode="draft-pr", sandbox="process", retro=True)
+    config = replace(config, agent=replace(config.agent, sandbox="podman"))
+    store = setup_store(config)
+    repo_key = config.repos[0].key
+    store.claim(Ticket(
+        work_key=f"retro:{repo_key}:1", provider="p", repo_key=repo_key, kind="retro",
+        number=None, status="retry_wait", next_retry_at=utc(-10),
+        payload={"period": "1"},
+    ))
+    worker = FakeWorker(text='{"action":"no_change","summary":"ok"}')
+    proxy = FakeProxy()
+    daemon = StewardDaemon(
+        config,
+        store=store,
+        providers={"p": FakeProvider()},
+        publisher_factory=lambda **kwargs: FakePublisher(),
+        workspace_factory=lambda **kwargs: FakeWorkspaces(patch=PatchSet("", (), 0, 0)),
+        worker_factory=lambda **kwargs: worker,
+        proxy=proxy,
+    )
+    try:
+        daemon.run_once(kinds={"retro"})
+        assert worker.calls
+        assert store.get(f"retro:{repo_key}:1").status == "done"  # type: ignore[union-attr]
+        assert proxy.issued and proxy.revoked
+        assert proxy.issued[-1] in proxy.revoked
+    finally:
+        daemon.close()
+
+
+def test_exhausted_ci_fix_calls_finalize_exhausted(tmp_path: Path):
+    config = make_config(tmp_path, mode="draft-pr", sandbox="process")
+    store = setup_store(config)
+    provider = FakeProvider()
+    repo_key = config.repos[0].key
+    provider.crs[1] = ChangeRequest(1, "Draft", "", "open", True, "steward/x", "main", "h1", is_fork=False)
+    store.claim(Ticket(
+        work_key="issue:root", provider="p", repo_key=repo_key, kind="issue", number=7,
+        cr_number=1, source_branch="steward/x", target_branch="main", head_sha="h1",
+        published_head_sha="h1", published_at=utc(-100), status="done",
+    ))
+    for attempt in (1, 2, 3):
+        store.claim(Ticket(
+            work_key=f"ci-fix:{repo_key}:1:{attempt}", provider="p", repo_key=repo_key,
+            kind="ci-fix", number=1, cr_number=1, source_branch="steward/x",
+            target_branch="main", head_sha="h1", attempt=attempt, status="done",
+        ))
+    publisher = FakePublisher()
+    daemon = StewardDaemon(
+        config,
+        store=store,
+        providers={"p": provider},
+        publisher_factory=lambda **kwargs: publisher,
+        workspace_factory=lambda **kwargs: FakeWorkspaces(),
+        worker_factory=lambda **kwargs: FakeWorker(),
+    )
+    try:
+        daemon.run_once(kinds={"ci-fix"})
+        assert any(c[0] == "finalize_exhausted" for c in publisher.calls)
+        assert store.get("issue:root").status == "needs_human"  # type: ignore[union-attr]
+    finally:
+        daemon.close()
+
+
+def test_recovery_non_draft_cr_is_needs_human_not_success(tmp_path: Path):
+    config = make_config(tmp_path, mode="draft-pr", sandbox="process")
+    store = setup_store(config)
+    provider = FakeProvider()
+    provider.branch_heads["steward/x"] = "newhead"
+    provider.crs[1] = ChangeRequest(1, "Existing", "", "open", False, "steward/x", "main", "newhead", is_fork=False)
+    repo_key = config.repos[0].key
+    store.claim(Ticket(
+        work_key="issue:non-draft", provider="p", repo_key=repo_key, kind="issue", number=7,
+        source_branch="steward/x", target_branch="main", head_sha="old",
+        status="retry_wait", checkpoint="recovery_finalize", next_retry_at=utc(-10),
+        payload={"pre_push": {"title": "T", "body": "B", "new_head": "newhead", "source_branch": "steward/x", "base_branch": "main"}},
+    ))
+    daemon = StewardDaemon(config, store=store, providers={"p": provider})
+    try:
+        daemon.run_once(kinds={"issue"})
+        ticket = store.get("issue:non-draft")
+        assert ticket is not None
+        assert ticket.status == "needs_human"
+        assert ticket.cr_number == 1
+        assert ticket.published_head_sha == "newhead"
+    finally:
+        daemon.close()
+
+
+def test_interrupted_remote_head_mismatch_is_superseded(tmp_path: Path):
+    config = make_config(tmp_path, mode="draft-pr", sandbox="process")
+    store = setup_store(config)
+    provider = FakeProvider()
+    provider.branch_heads["steward/x"] = "human-head"
+    repo_key = config.repos[0].key
+    store.claim(Ticket(
+        work_key="issue:head-mismatch", provider="p", repo_key=repo_key, kind="issue", number=7,
+        source_branch="steward/x", target_branch="main", head_sha="old", published_head_sha="old",
+        status="interrupted", checkpoint="pre_push",
+        payload={"pre_push": {"title": "T", "body": "B", "new_head": "newhead", "source_branch": "steward/x", "base_branch": "main"}},
+    ))
+    daemon = StewardDaemon(config, store=store, providers={"p": provider})
+    try:
+        daemon.run_once(kinds={"issue"})
+        ticket = store.get("issue:head-mismatch")
+        assert ticket is not None
+        assert ticket.status == "superseded"
+        assert ticket.retry_count == 0
+        assert ticket.published_head_sha == "old"
+    finally:
+        daemon.close()

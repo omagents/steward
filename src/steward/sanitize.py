@@ -97,7 +97,7 @@ def _escape_leading_slash(line_prefix: str, rest: str) -> str:
 def _neutralize_gitlab_lines(text: str) -> str:
     def repl(match: re.Match[str]) -> str:
         full = match.group(0)
-        slash_index = full.rfind("/")
+        slash_index = match.start(1) - match.start(0) - 1
         return full[:slash_index] + "\\/" + full[slash_index + 1 :]
 
     current = text
@@ -112,7 +112,7 @@ def _neutralize_gitlab_lines(text: str) -> str:
 def _neutralize_builtin_slash_commands(text: str) -> str:
     def repl(match: re.Match[str]) -> str:
         full = match.group(0)
-        slash_index = full.rfind("/")
+        slash_index = match.start(1) - match.start(0) - 1
         return full[:slash_index] + "\\/" + full[slash_index + 1 :]
 
     current = text

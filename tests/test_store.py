@@ -281,7 +281,7 @@ def test_resets_terminal_generation_and_cr_initialization(store: SqliteStore):
     assert store.next_reset_generation(repo, "cr", "5") == 1
     assert store.next_reset_generation(repo, "cr", "5") == 2
     assert store.current_reset_generation(repo, "cr", "5") == 2
-    claimed = store.claim(make_ticket("ci-fix:github:github.com/o/r:5:1", kind="ci-fix", number=5, cr_number=5, attempt=1))
+    claimed = store.claim(make_ticket("ci-fix:github:github.com/o/r:5:1", kind="ci-fix", number=5, cr_number=5, attempt=1, status="done"))
     assert claimed.outcome == "claimed"
     assert claimed.ticket is not None
     assert claimed.ticket.cr_reset_generation == 2
@@ -468,3 +468,43 @@ def test_create_store_sqlite_lock_free(tmp_path: Path):
         assert isinstance(st, SqliteStore)
     finally:
         st.close()
+
+
+def test_terminal_cr_transition_supersedes_ready_review_siblings(store: SqliteStore):
+    repo = "github:github.com/o/r"
+    base = make_ticket(
+        "issue:siblings", number=40, cr_number=40, source_branch="steward/x",
+        head_sha="h", published_head_sha="h", published_at=utcnow(), status="waiting_ci",
+    )
+    store.claim(base)
+    ready = make_ticket(
+        "ready:siblings", kind="ready", number=40, cr_number=40,
+        source_branch="steward/x", head_sha="h", status="queued",
+    )
+    review = make_ticket(
+        "review:siblings", kind="review", number=40, cr_number=40,
+        source_branch="steward/x", head_sha="h", status="queued",
+    )
+    assert store.claim(ready).outcome == "claimed"
+    assert store.claim(review).outcome == "claimed"
+    store.update(replace(store.get(base.work_key), status="needs_human"))
+    assert store.get(ready.work_key).status == "superseded"  # type: ignore[union-attr]
+    assert store.get(review.work_key).status == "superseded"  # type: ignore[union-attr]
+
+
+def test_postgres_writer_creation_acquires_advisory_lock(monkeypatch):
+    from steward.config import StorageConfig
+    from steward.store import PostgresStore
+
+    calls = []
+    monkeypatch.setattr(PostgresStore, "acquire_writer_lock", lambda self: calls.append(True) or True)
+    monkeypatch.setattr(
+        "steward.store.create_engine",
+        lambda *args, **kwargs: type("E", (), {"dispose": lambda self: None})(),
+    )
+    store = create_store(
+        StorageConfig(backend="postgres", postgres_dsn="postgresql://u:p@localhost/db"),
+        writer=True,
+    )
+    assert calls == [True]
+    store.close()

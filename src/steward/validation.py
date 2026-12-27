@@ -129,7 +129,7 @@ def validate_patch_for_publication(
         return [f"unsafe patch: {exc}"]
     if not parsed.files:
         reasons.append("patch contains no changed files")
-    patterns = list(protected_paths) or ()
+    patterns = list(protected_paths) if protected_paths else list(getattr(repo, "protected_paths", ()) or ())
     touched = protected_paths_touched(parsed.files, patterns)
     if touched:
         reasons.append(f"protected paths touched: {', '.join(touched)}")
@@ -280,7 +280,16 @@ def _authorization_ok(
         reasons.append(f"edit provenance check failed: {exc}")
         provenance = None
     if provenance is not None:
-        if provenance.unexplained_update:
+        current_hash = issue_content_hash(issue.title, issue.body)
+        hash_matches = bool(
+            ticket is not None
+            and getattr(ticket, "authorized_content_hash", None)
+            and current_hash == ticket.authorized_content_hash
+        )
+        # Gitea cannot expose body edit history. At scan/claim time an
+        # unexplained update fails closed; after claim, an unchanged content
+        # hash proves benign label/comment activity without accepting edits.
+        if provenance.unexplained_update and not hash_matches:
             reasons.append("unexplained issue update after authorization")
         for edit in provenance.edits:
             if not edit.editor:
@@ -292,7 +301,6 @@ def _authorization_ok(
             except ProviderError as exc:
                 reasons.append(f"edit actor verification failed: {exc}")
     if ticket is not None and getattr(ticket, "authorized_content_hash", None):
-        current_hash = issue_content_hash(issue.title, issue.body)
         if current_hash != ticket.authorized_content_hash:
             reasons.append("issue content changed after authorization")
 
@@ -466,7 +474,16 @@ def validate_write(context: ValidationContext | Mapping[str, Any]) -> Validation
             else:
                 if cr.author not in repo.allowed_authors:
                     reasons.append("human author is not allowlisted for review")
+    elif operation == "retro":
+        if ctx.patch is not None:
+            reasons.extend(
+                validate_patch_for_publication(
+                    ctx.patch, repo=repo, ticket_kind="retro", secrets=sorted(secrets)
+                )
+            )
     elif operation == "terminal":
+        # Terminal cleanup is deliberately exempt from stop-label checks, but
+        # still passes common mode/lock/outbound validation above.
         pass
     else:
         reasons.append(f"unknown validation operation: {operation}")

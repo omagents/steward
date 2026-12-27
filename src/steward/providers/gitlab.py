@@ -423,13 +423,13 @@ class GitLabProvider(SCMProvider):
         self._request("POST", self._p(repo, f"/issues/{number}/notes"), json={"body": body})
 
     def add_issue_label(self, repo: RepoRef, number: int, label: str) -> None:
-        self._request("PUT", self._p(repo, f"/issues/{number}/add_labels"), json={"labels": label})
+        self._request("PUT", self._p(repo, f"/issues/{number}"), json={"add_labels": label})
 
     def remove_issue_label(self, repo: RepoRef, number: int, label: str) -> None:
         response = self._request(
             "PUT",
-            self._p(repo, f"/issues/{number}/remove_labels"),
-            json={"labels": label},
+            self._p(repo, f"/issues/{number}"),
+            json={"remove_labels": label},
             raise_for_status=False,
         )
         if response.status_code in {200, 204, 404}:
@@ -672,8 +672,10 @@ class GitLabProvider(SCMProvider):
         comments: Sequence[ReviewComment] = (),
     ) -> None:
         self.validate_review_event(event)
-        lines = [body, "", f"expected_head_sha: {expected_head_sha}"]
-        if event == "request_changes":
+        lines = [body]
+        if f"expected_head_sha: {expected_head_sha}" not in body:
+            lines.extend(["", f"expected_head_sha: {expected_head_sha}"])
+        if event == "request_changes" and "Verdict: request_changes" not in body:
             lines.append("Verdict: request_changes")
         if comments:
             lines.append("Findings:")
@@ -686,13 +688,13 @@ class GitLabProvider(SCMProvider):
         self._request("POST", self._p(repo, f"/merge_requests/{number}/notes"), json={"body": body})
 
     def add_change_request_label(self, repo: RepoRef, number: int, label: str) -> None:
-        self._request("PUT", self._p(repo, f"/merge_requests/{number}/add_labels"), json={"labels": label})
+        self._request("PUT", self._p(repo, f"/merge_requests/{number}"), json={"add_labels": label})
 
     def remove_change_request_label(self, repo: RepoRef, number: int, label: str) -> None:
         response = self._request(
             "PUT",
-            self._p(repo, f"/merge_requests/{number}/remove_labels"),
-            json={"labels": label},
+            self._p(repo, f"/merge_requests/{number}"),
+            json={"remove_labels": label},
             raise_for_status=False,
         )
         if response.status_code in {200, 204, 404}:

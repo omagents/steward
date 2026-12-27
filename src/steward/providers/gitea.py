@@ -592,8 +592,10 @@ class GiteaProvider(SCMProvider):
         comments: Sequence[ReviewComment] = (),
     ) -> None:
         self.validate_review_event(event)
-        lines = [body, "", f"expected_head_sha: {expected_head_sha}"]
-        if event == "request_changes":
+        lines = [body]
+        if f"expected_head_sha: {expected_head_sha}" not in body:
+            lines.extend(["", f"expected_head_sha: {expected_head_sha}"])
+        if event == "request_changes" and "Verdict: request_changes" not in body:
             lines.append("Verdict: request_changes")
         if comments:
             lines.append("Findings:")

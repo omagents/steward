@@ -63,7 +63,11 @@ def _transition_with_notify(
         status=new_status,
         notification_pending=True if (new_status == "needs_human" and notify) else current.notification_pending,
     )
-    updated = store.update_cas(candidate, expected_status)
+    updated = store.update_cas(
+        candidate,
+        expected_status,
+        supersede_review_on_done=(new_status == "done" and reason == "cr-closed"),
+    )
     if updated is None:
         return None
     if notify and publisher is not None:
@@ -196,28 +200,15 @@ def reconcile_waiting_ci(
             result.errors.append(f"{ticket.work_key}: {exc}")
             continue
         is_retro = ticket.kind == "retro" or ticket.origin_kind == "retro"
-        if ticket.kind == "ci-fix":
-            if checks.complete and checks.overall_bucket == "fail":
-                new_status = "needs_human" if is_retro else "done"
-                reason = "retro-ci-failed" if is_retro else "ci-fix-failed"
-                if _transition_with_notify(store, publisher, ticket, new_status, reason):
-                    result.transitions.append(
-                        {"work_key": ticket.work_key, "status": new_status, "reason": reason}
-                    )
-                continue
-            if checks.complete and checks.overall_bucket == "pass":
-                if _transition_with_notify(store, publisher, ticket, "done", "ci-fix-green"):
-                    result.transitions.append(
-                        {"work_key": ticket.work_key, "status": "done", "reason": "ci-fix-green"}
-                    )
-                continue
-            if _wait_timeout(store, publisher, ticket, repo, now_ts, result):
-                continue
-            continue
-        if checks.complete and checks.overall_bucket == "fail" and is_retro:
-            if _transition_with_notify(store, publisher, ticket, "needs_human", "retro-ci-failed"):
+        if checks.complete and checks.overall_bucket == "fail":
+            # A failed current head closes this waiting attempt so the scanner
+            # can allocate the next bounded ci-fix attempt. Retro is different:
+            # its CI failure always requires a human, never another code change.
+            new_status = "needs_human" if is_retro else "done"
+            reason = "retro-ci-failed" if is_retro else "ci-failed"
+            if _transition_with_notify(store, publisher, ticket, new_status, reason):
                 result.transitions.append(
-                    {"work_key": ticket.work_key, "status": "needs_human", "reason": "retro-ci-failed"}
+                    {"work_key": ticket.work_key, "status": new_status, "reason": reason}
                 )
             continue
         if checks.complete and checks.overall_bucket == "pass":
@@ -226,12 +217,22 @@ def reconcile_waiting_ci(
                 and required_checks_passed(checks, repo.required_checks)
                 and has_blocking_pass(checks, repo)
             )
-            if ready_capable:
-                published_at = ticket.published_at or ticket.created_at
-                published_ts = _parse_ts(published_at)
-                if published_ts is not None and now_ts - published_ts >= repo.ready_grace_seconds:
-                    # Ready writes happen only through a separately claimed ready work key.
-                    continue
+            published_at = ticket.published_at or ticket.created_at
+            published_ts = _parse_ts(published_at)
+            grace_elapsed = published_ts is not None and now_ts - published_ts >= repo.ready_grace_seconds
+            if ready_capable and grace_elapsed:
+                if ticket.kind == "ci-fix":
+                    # The repair attempt is complete. The parent/tracker stays
+                    # waiting for a separately claimed ready work key.
+                    if _transition_with_notify(store, publisher, ticket, "done", "ci-fix-green"):
+                        result.transitions.append(
+                            {"work_key": ticket.work_key, "status": "done", "reason": "ci-fix-green"}
+                        )
+                # Primary/tracking parents stay waiting: only a claimed ready
+                # ticket may perform the ready write and close them.
+                continue
+            # Missing required checks or an unelapsed grace period is still a
+            # bounded wait and must eventually time out, never look green.
             if _wait_timeout(store, publisher, ticket, repo, now_ts, result):
                 continue
             continue

@@ -488,6 +488,23 @@ class StewardDaemon:
                             )
                             continue
                     generation = self.store.current_reset_generation(repo.key, "cr", str(cr.number))
+                    if cr.state == "open" and not cr.draft and ticket.kind in {"issue", "security", "janitor", "retro"}:
+                        self.store.update_cas(
+                            replace(
+                                ticket,
+                                cr_number=cr.number,
+                                cr_reset_generation=generation,
+                                source_branch=branch or ticket.source_branch,
+                                published_head_sha=new_head,
+                                published_at=utcnow(),
+                                head_sha=new_head,
+                                status="needs_human",
+                                notification_pending=True,
+                                checkpoint="published",
+                            ),
+                            "interrupted",
+                        )
+                        continue
                     new_status = (
                         "waiting_ci"
                         if ticket.kind in {"issue", "ci-fix", "security", "janitor", "retro"}
@@ -509,8 +526,19 @@ class StewardDaemon:
                         "interrupted",
                     )
                     continue
-                # Remote branch did not confirm checkpoint head: no confirmed remote progress.
-                self._no_remote_progress(ticket)
+                if remote_head and remote_head not in {
+                    new_head,
+                    ticket.head_sha,
+                    ticket.published_head_sha,
+                }:
+                    self.store.update_cas(
+                        replace(ticket, status="superseded", notification_pending=False),
+                        "interrupted",
+                    )
+                else:
+                    # Remote branch did not confirm checkpoint head: no confirmed
+                    # remote progress, and no phantom published head is persisted.
+                    self._no_remote_progress(ticket)
                 continue
             if ticket.kind == "review" and cr is not None:
                 try:
@@ -576,6 +604,144 @@ class StewardDaemon:
 
     def _no_remote_progress(self, ticket: Ticket) -> None:
         self._schedule_recovery_retry(ticket)
+
+    def _resume_recovery_finalize(self, kinds: set[str] | None = None) -> list[str]:
+        """Reconcile timed-out post-checkpoint retries before any worker run."""
+        errors: list[str] = []
+        now_ts = time.time()
+        for ticket in self.store.list_tickets(status="retry_wait"):
+            if ticket.checkpoint != "recovery_finalize":
+                continue
+            if kinds is not None and ticket.kind not in kinds and ticket.origin_kind not in kinds:
+                continue
+            if ticket.next_retry_at:
+                due = ticket.next_retry_at.replace("Z", "+00:00")
+                try:
+                    if datetime.fromisoformat(due).timestamp() > now_ts:
+                        continue
+                except ValueError:
+                    pass
+            try:
+                repo = self.config.repo_by_key(ticket.repo_key)
+            except Exception:
+                self.store.update_cas(replace(ticket, status="superseded"), "retry_wait")
+                continue
+            if repo.mode != "draft-pr":
+                continue
+            try:
+                provider = self._provider(repo)
+                ref = self.refs[repo.key]
+                publisher = self._publisher(repo, provider, ref)
+            except ProviderError as exc:
+                errors.append(f"{ticket.work_key}: {exc}")
+                continue
+            try:
+                if ticket.kind == "issue":
+                    pre = (ticket.payload or {}).get("pre_push") or {}
+                    branch = pre.get("source_branch") or ticket.source_branch
+                    cr = None
+                    if branch:
+                        cr = provider.find_change_request_by_branch(ref, branch, state="all")
+                    if cr is not None:
+                        if cr.state != "open" or cr.merged:
+                            self.store.update_cas(replace(ticket, status="done"), "retry_wait")
+                            continue
+                        if not cr.draft and ticket.kind in {"issue", "security", "janitor", "retro"}:
+                            generation = self.store.current_reset_generation(repo.key, "cr", str(cr.number))
+                            self.store.update_cas(
+                                replace(
+                                    ticket,
+                                    cr_number=cr.number,
+                                    cr_reset_generation=generation,
+                                    published_head_sha=pre.get("new_head") or ticket.published_head_sha,
+                                    published_at=utcnow(),
+                                    head_sha=pre.get("new_head") or ticket.head_sha,
+                                    status="needs_human",
+                                    notification_pending=True,
+                                    checkpoint="published",
+                                ),
+                                "retry_wait",
+                            )
+                            continue
+                        generation = self.store.current_reset_generation(repo.key, "cr", str(cr.number))
+                        self.store.update_cas(
+                            replace(
+                                ticket,
+                                cr_number=cr.number,
+                                cr_reset_generation=generation,
+                                source_branch=branch or ticket.source_branch,
+                                published_head_sha=pre.get("new_head") or ticket.published_head_sha,
+                                published_at=utcnow(),
+                                head_sha=pre.get("new_head") or ticket.head_sha,
+                                status="waiting_ci",
+                                checkpoint="published",
+                            ),
+                            "retry_wait",
+                        )
+                        continue
+                    result = publisher.recover_create_cr(ticket)
+                    outcome = str(getattr(result.outcome, "value", result.outcome))
+                    if outcome == "published":
+                        self.store.update_cas(
+                            replace(ticket, status="waiting_ci", checkpoint="published"),
+                            "retry_wait",
+                        )
+                    elif outcome in {"done", "needs_human", "superseded"}:
+                        self.store.update_cas(replace(ticket, status=outcome), "retry_wait")
+                    else:
+                        self._schedule_retry_wait_ticket(ticket)
+                elif ticket.kind == "reply":
+                    body = str((ticket.payload or {}).get("reply_body") or (ticket.payload or {}).get("body") or "")
+                    result = publisher.finalize_issue_reply(ticket, body=body)
+                    outcome = str(getattr(result.outcome, "value", result.outcome))
+                    if outcome == "done":
+                        self.store.update_cas(replace(ticket, status="done"), "retry_wait")
+                    elif outcome in {"needs_human", "superseded"}:
+                        self.store.update_cas(replace(ticket, status=outcome), "retry_wait")
+                    else:
+                        self._schedule_retry_wait_ticket(ticket)
+                elif ticket.kind == "review":
+                    body = str((ticket.payload or {}).get("review_body") or (ticket.payload or {}).get("body") or "")
+                    result = publisher.finalize_review(
+                        ticket,
+                        body=body,
+                        event=str((ticket.payload or {}).get("review_event") or "comment"),
+                    )
+                    outcome = str(getattr(result.outcome, "value", result.outcome))
+                    if outcome == "done":
+                        self.store.update_cas(replace(ticket, status="done"), "retry_wait")
+                    elif outcome in {"needs_human", "superseded"}:
+                        self.store.update_cas(replace(ticket, status=outcome), "retry_wait")
+                    else:
+                        self._schedule_retry_wait_ticket(ticket)
+                else:
+                    self._schedule_retry_wait_ticket(ticket)
+            except (ProviderError, ProviderRateLimitError) as exc:
+                errors.append(f"{ticket.work_key}: {exc}")
+                current = self.store.get(ticket.work_key) or ticket
+                if current.status == "retry_wait":
+                    delay = min(3600, 60 * (2 ** max(0, current.retry_count)))
+                    self.store.update_cas(
+                        replace(current, next_retry_at=_iso_time(time.time() + delay)),
+                        "retry_wait",
+                    )
+            except Exception as exc:
+                errors.append(f"{ticket.work_key}: {exc}")
+        return errors
+
+    def _schedule_retry_wait_ticket(self, ticket: Ticket) -> None:
+        current = self.store.get(ticket.work_key) or ticket
+        count = current.retry_count + 1
+        if count >= current.max_retries:
+            self.store.update_cas(
+                replace(current, status="needs_human", retry_count=count, notification_pending=True),
+                current.status,
+            )
+            return
+        next_retry = _iso_time(time.time() + min(3600, 60 * (2 ** max(0, count - 1))))
+        self.store.update_cas(
+            replace(current, retry_count=count, next_retry_at=next_retry), current.status
+        )
 
     def _retry_pending_notifications(self, kinds: set[str] | None = None) -> list[str]:
         errors: list[str] = []
@@ -652,6 +818,54 @@ class StewardDaemon:
             payload=payload,
         )
 
+    def _finalize_exhausted(self, kinds: set[str] | None = None) -> list[str]:
+        if kinds is not None and "ci-fix" not in kinds:
+            return []
+        errors: list[str] = []
+        for repo in self.config.repos:
+            if repo.mode != "draft-pr":
+                continue
+            try:
+                provider = self._provider(repo)
+                ref = self.refs[repo.key]
+                publisher = self._publisher(repo, provider, ref)
+                crs = provider.list_open_change_requests(ref)
+            except Exception as exc:
+                errors.append(f"{repo.key} exhausted scan: {exc}")
+                continue
+            for cr in crs:
+                if cr.state != "open" or cr.merged or not cr.draft or not cr.source_branch.startswith("steward/"):
+                    continue
+                if self.store.has_terminal_for_cr(repo.key, cr.number):
+                    continue
+                tickets = self.store.list_tickets(repo_key=repo.key, cr_number=cr.number)
+                if any(t.kind == "retro" or t.origin_kind == "retro" for t in tickets):
+                    continue
+                last = self.store.get_last_published_ticket(repo.key, cr.number, cr.source_branch)
+                if last is None or last.published_head_sha != cr.head_sha:
+                    continue
+                if any(
+                    t.status in {"queued", "running", "waiting_ci", "retry_wait", "interrupted"}
+                    and not t.tracking_only
+                    and t.kind in {"issue", "janitor", "security", "ci-fix"}
+                    for t in tickets
+                ):
+                    continue
+                generation = self.store.current_reset_generation(repo.key, "cr", str(cr.number))
+                attempts = self.store.next_attempt_for_cr(
+                    repo.key, cr.number, reset_generation=generation
+                )
+                if attempts + 1 <= repo.max_attempts:
+                    continue
+                try:
+                    publisher.finalize_exhausted(last, reason="max-attempts")
+                    self.store.update(
+                        replace(last, status="needs_human", notification_pending=True)
+                    )
+                except Exception as exc:
+                    errors.append(f"{repo.key} exhausted #{cr.number}: {exc}")
+        return errors
+
     def _issue_from_payload(self, payload: dict[str, Any]) -> Issue:
         data = payload.get("issue") or {}
         return Issue(
@@ -704,11 +918,32 @@ class StewardDaemon:
         ticket: Ticket,
         *,
         reclaimed: bool = False,
+        now: float | None = None,
     ) -> PublishResult:
         repo = self.config.repo_by_key(item.repo_key)
         provider = self._provider(repo)
         ref = self.refs[repo.key]
         publisher = self._publisher(repo, provider, ref)
+
+        if ticket.kind == "retro":
+            retro_summary = run_retro_once(
+                self.config,
+                self.providers,
+                self.store,
+                self._retro_workspaces(),
+                self._retro_worker(),
+                self._retro_publisher(),
+                now=now,
+                retry_ticket=ticket,
+            )
+            current = self.store.get(ticket.work_key) or ticket
+            if current.status == "waiting_ci":
+                return PublishResult(PublishOutcome.published, "retro published", branch=current.source_branch, number=current.cr_number, head_sha=current.published_head_sha or "")
+            if current.status == "done":
+                return PublishResult(PublishOutcome.done, "retro done")
+            if current.status == "superseded":
+                return PublishResult(PublishOutcome.superseded, "retro superseded")
+            return PublishResult(PublishOutcome.needs_human, "retro requires human")
 
         if item.kind == "ready":
             result = publisher.finalize_ready(ticket)
@@ -780,6 +1015,20 @@ class StewardDaemon:
             )
 
         worker = self._worker()
+
+        def run_worker(*args: Any, **kwargs: Any) -> Any:
+            nonlocal proxy_token
+            try:
+                return worker.run(*args, **kwargs)
+            finally:
+                # Revoke the scoped model credential as soon as Pi exits,
+                # before patch extraction or any Publisher/provider write.
+                if proxy is not None and proxy_token:
+                    try:
+                        proxy.revoke_token(proxy_token)
+                    finally:
+                        proxy_token = None
+
         try:
             if ticket.kind == "review":
                 cr_number = ticket.cr_number or item.number
@@ -806,7 +1055,7 @@ class StewardDaemon:
                     max_prompt_bytes=repo.max_prompt_bytes,
                 )
                 artifact_dir = Path(workspace) / "artifacts"
-                result = worker.run(workspace, prompt, artifact_dir, read_only=True, env=worker_env)
+                result = run_worker(workspace, prompt, artifact_dir, read_only=True, env=worker_env)
                 if result.budget_exceeded:
                     return PublishResult(PublishOutcome.needs_human, "worker budget exceeded")
                 if result.timed_out or result.exit_code != 0:
@@ -830,7 +1079,7 @@ class StewardDaemon:
                     max_prompt_bytes=repo.max_prompt_bytes,
                 )
                 artifact_dir = Path(workspace) / "artifacts"
-                result = worker.run(workspace, prompt, artifact_dir, read_only=True, env=worker_env)
+                result = run_worker(workspace, prompt, artifact_dir, read_only=True, env=worker_env)
                 if result.budget_exceeded:
                     return PublishResult(PublishOutcome.needs_human, "worker budget exceeded")
                 if result.timed_out or result.exit_code != 0:
@@ -877,7 +1126,7 @@ class StewardDaemon:
                     max_prompt_bytes=repo.max_prompt_bytes,
                 )
                 artifact_dir = Path(workspace) / "artifacts"
-                result = worker.run(workspace, prompt, artifact_dir, read_only=False, env=worker_env)
+                result = run_worker(workspace, prompt, artifact_dir, read_only=False, env=worker_env)
                 if result.budget_exceeded:
                     return PublishResult(PublishOutcome.needs_human, "worker budget exceeded")
                 if result.timed_out or result.exit_code != 0:
@@ -919,7 +1168,7 @@ class StewardDaemon:
                 max_prompt_bytes=repo.max_prompt_bytes,
             )
             artifact_dir = Path(workspace) / "artifacts"
-            result = worker.run(workspace, prompt, artifact_dir, read_only=False, env=worker_env)
+            result = run_worker(workspace, prompt, artifact_dir, read_only=False, env=worker_env)
             if result.budget_exceeded:
                 return PublishResult(PublishOutcome.needs_human, "worker budget exceeded")
             if result.timed_out or result.exit_code != 0:
@@ -1052,6 +1301,7 @@ class StewardDaemon:
             self.store.recover_expired(now)
             summary.errors.extend(self._reconcile_interrupted(kinds))
             summary.errors.extend(self._retry_pending_notifications(kinds))
+            summary.errors.extend(self._resume_recovery_finalize(kinds))
             reconcile_result = reconcile_waiting_ci(
                 self.config,
                 self.providers,
@@ -1092,13 +1342,10 @@ class StewardDaemon:
                 summary.needs_human += retro_summary.needs_human
                 summary.errors.extend(retro_summary.errors)
 
+            summary.errors.extend(self._finalize_exhausted(kinds))
             scan_kinds = None if kinds is None else {k for k in kinds if k != "retro"}
-            if kinds is None or scan_kinds:
-                scan_result = self.scan(kinds=scan_kinds)
-                summary.scanned += len(scan_result.items)
-                summary.errors.extend(scan_result.errors)
-                items_to_run: list[tuple[ScanItem, Ticket, bool]] = []
-                for item in retry_items:
+            items_to_run: list[tuple[ScanItem, Ticket, bool]] = []
+            for item in retry_items:
                     repo = self.config.repo_by_key(item.repo_key)
                     existing = self.store.get(item.work_key)
                     if existing is None:
@@ -1113,6 +1360,10 @@ class StewardDaemon:
                             )
                         ) or existing
                     items_to_run.append((item, existing, True))
+            if kinds is None or scan_kinds:
+                scan_result = self.scan(kinds=scan_kinds)
+                summary.scanned += len(scan_result.items)
+                summary.errors.extend(scan_result.errors)
                 for item in scan_result.items:
                     repo = self.config.repo_by_key(item.repo_key)
                     if repo.mode == "observe":
@@ -1133,36 +1384,48 @@ class StewardDaemon:
                         )
                     ) or claim.ticket
                     items_to_run.append((item, running_ticket, False))
-                for item, ticket, reclaimed in items_to_run:
-                    repo = self.config.repo_by_key(item.repo_key)
-                    if repo.mode != "draft-pr":
-                        continue
-                    run_id = self.store.add_run(ticket.work_key, kind=ticket.kind)
-                    try:
-                        result = self._execute_item(item, ticket, reclaimed=reclaimed)
-                    except Exception as exc:
-                        result = PublishResult(PublishOutcome.needs_human, f"{type(exc).__name__}: {exc}")
-                        summary.errors.append(f"{ticket.work_key}: {exc}")
-                    outcome = str(getattr(result.outcome, "value", result.outcome))
-                    status = transition(ticket.kind, outcome)
-                    latest = self.store.get(ticket.work_key) or ticket
-                    if status is not None:
-                        notification_pending = latest.notification_pending or outcome == "needs_human"
-                        self.store.update(replace(latest, status=status.value, notification_pending=notification_pending))
-                    self.store.finish_run(
-                        run_id,
-                        outcome=outcome,
-                        exit_code=0 if outcome in {"published", "done"} else 1,
-                        detail=getattr(result, "reason", ""),
-                    )
-                    if outcome in {"published", "done"}:
-                        summary.completed += 1
-                    elif outcome == "needs_human":
-                        summary.needs_human += 1
-                    elif outcome == "superseded":
-                        self.store.update(
-                            replace(self.store.get(ticket.work_key) or latest, status="superseded")
+            for item, ticket, reclaimed in items_to_run:
+                repo = self.config.repo_by_key(item.repo_key)
+                if repo.mode != "draft-pr":
+                    continue
+                run_id = self.store.add_run(ticket.work_key, kind=ticket.kind)
+                try:
+                    result = self._execute_item(item, ticket, reclaimed=reclaimed, now=now)
+                except Exception as exc:
+                    result = PublishResult(PublishOutcome.needs_human, f"{type(exc).__name__}: {exc}")
+                    summary.errors.append(f"{ticket.work_key}: {exc}")
+                outcome = str(getattr(result.outcome, "value", result.outcome))
+                status = transition(ticket.kind, outcome)
+                latest = self.store.get(ticket.work_key) or ticket
+                if outcome == "retry_wait":
+                    retry_count = latest.retry_count + 1
+                    if retry_count >= latest.max_retries:
+                        status = TicketStatus.needs_human
+                        latest = replace(latest, retry_count=retry_count)
+                    else:
+                        delay = min(3600, 60 * (2 ** max(0, retry_count - 1)))
+                        latest = replace(
+                            latest,
+                            retry_count=retry_count,
+                            next_retry_at=_iso_time(time.time() + delay),
                         )
+                if status is not None:
+                    notification_pending = latest.notification_pending or outcome == "needs_human"
+                    self.store.update(replace(latest, status=status.value, notification_pending=notification_pending))
+                self.store.finish_run(
+                    run_id,
+                    outcome=outcome,
+                    exit_code=0 if outcome in {"published", "done"} else 1,
+                    detail=getattr(result, "reason", ""),
+                )
+                if outcome in {"published", "done"}:
+                    summary.completed += 1
+                elif outcome == "needs_human":
+                    summary.needs_human += 1
+                elif outcome == "superseded":
+                    self.store.update(
+                        replace(self.store.get(ticket.work_key) or latest, status="superseded")
+                    )
             self._discover_security_and_janitor(summary, kinds=kinds)
             return summary
         finally:
@@ -1197,23 +1460,42 @@ class StewardDaemon:
 
     def _retro_worker(self) -> Any:
         worker = self._worker()
-        if self.config.agent.sandbox == "podman" or self.proxy is not None:
-            proxy = self._ensure_proxy()
-            if proxy is not None and not getattr(worker, "default_env", None):
+        if self.config.agent.sandbox != "podman" and self.proxy is None:
+            return worker
+        proxy = self._ensure_proxy()
+        if proxy is None:
+            return worker
+
+        class RetroWorker:
+            def run(self, workspace: Path, prompt: str, artifact_dir: Path, **kwargs: Any) -> Any:
                 token = proxy.issue_token(routes={"model"})
-                worker.default_env = build_worker_env(
-                    dict(os.environ),
-                    container_sandbox_home=Path("/run/steward/home"),
-                    role="pi",
-                    model_proxy_url=self.config.agent.model_proxy_url,
-                    proxy_token=token,
-                    secret_values=_all_secrets(self.config),
-                    agent_provider=self.config.agent.provider,
-                    agent_model=self.config.agent.model,
-                )
-                worker._steward_proxy_token = token
-                worker._steward_proxy = proxy
-        return worker
+                try:
+                    write_pi_models_config(
+                        Path(workspace) / "home",
+                        api_protocol=self_agent.api_protocol,
+                        model=self_agent.model,
+                        model_proxy_url=self_agent.model_proxy_url,
+                    )
+                    env = build_worker_env(
+                        dict(os.environ),
+                        container_sandbox_home=Path("/run/steward/home"),
+                        role="pi",
+                        model_proxy_url=self_agent.model_proxy_url,
+                        proxy_token=token,
+                        secret_values=_all_secrets(self_config),
+                        agent_provider=self_agent.provider,
+                        agent_model=self_agent.model,
+                    )
+                    kwargs["env"] = env
+                    return worker.run(workspace, prompt, artifact_dir, **kwargs)
+                finally:
+                    # Retro has the same worker-exit revocation boundary as
+                    # issue/ci-fix/review/reply workers.
+                    proxy.revoke_token(token)
+
+        self_agent = self.config.agent
+        self_config = self.config
+        return RetroWorker()
 
     def _retro_publisher(self) -> Any:
         repo = self.config.repo_by_key(self.config.retro.target_repo)

@@ -80,6 +80,7 @@ class PiRpcWorker:
         if "--no-mcp" in supported:
             argv.append("--no-mcp")
         argv.extend(["--tools", READ_ONLY_TOOLS if read_only else CODING_TOOLS])
+        argv.extend(["--provider", "steward", "--model", self.agent.model])
         return argv
 
     def run(

@@ -126,6 +126,7 @@ def run_retro_once(
     publisher: Any,
     *,
     now: float | None = None,
+    retry_ticket: Ticket | None = None,
 ) -> RunSummary:
     summary = RunSummary()
     if not getattr(config.retro, "enabled", False):
@@ -146,27 +147,31 @@ def run_retro_once(
         return summary
     now_ts = now if now is not None else time.time()
     period = str(int(now_ts) // (config.retro.interval_days * 86400))
-    work_key = make_work_key("retro", target.key, period=period)
-    if store.has_work_key(work_key):
+    work_key = retry_ticket.work_key if retry_ticket is not None else make_work_key("retro", target.key, period=period)
+    if retry_ticket is None and store.has_work_key(work_key):
         return summary
     summary.scanned += 1
-    ticket = Ticket(
-        work_key=work_key,
-        provider=target.provider,
-        repo_key=target.key,
-        kind="retro",
-        number=None,
-        target_branch="main",
-        status="running",
-        attempt=0,
-        origin_kind="retro",
-        payload={"period": period},
-    )
-    claimed = store.claim(ticket)
-    if claimed.outcome != "claimed" or claimed.ticket is None:
-        return summary
-    ticket = claimed.ticket
-    summary.claimed += 1
+    if retry_ticket is not None:
+        ticket = retry_ticket
+        period = str((ticket.payload or {}).get("period") or period)
+    else:
+        ticket = Ticket(
+            work_key=work_key,
+            provider=target.provider,
+            repo_key=target.key,
+            kind="retro",
+            number=None,
+            target_branch="main",
+            status="running",
+            attempt=0,
+            origin_kind="retro",
+            payload={"period": period},
+        )
+        claimed = store.claim(ticket)
+        if claimed.outcome != "claimed" or claimed.ticket is None:
+            return summary
+        ticket = claimed.ticket
+        summary.claimed += 1
 
     def mark_terminal(status: str, reason: str = "") -> None:
         nonlocal ticket

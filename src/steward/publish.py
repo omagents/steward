@@ -551,7 +551,32 @@ class Publisher:
         except Exception as exc:
             return self._classify_exception(exc, checkpointed=False)
 
+    def _validate_terminal_cleanup(self, ticket: Ticket) -> None:
+        cr = None
+        issue = None
+        if ticket.cr_number is not None:
+            cr = self.provider.get_change_request(self.ref, ticket.cr_number)
+        elif ticket.number is not None:
+            issue = self.provider.get_issue(self.ref, ticket.number)
+        validation = validate_write(
+            ValidationContext(
+                operation="terminal",
+                terminal_cleanup=True,
+                provider=self.provider,
+                repo=self.repo,
+                ref=self.ref,
+                store=self.store,
+                ticket=ticket,
+                config=self.config,
+                cr=cr,
+                issue=issue,
+            )
+        )
+        if not validation.ok:
+            raise PublicationRejected("; ".join(validation.reasons))
+
     def mark_needs_human(self, ticket: Ticket, *, reason: str = "") -> PublishResult:
+        self._validate_terminal_cleanup(ticket)
         kind, number = self._label_target(ticket)
         if kind == "cr":
             self.provider.add_change_request_label(self.ref, number, self.repo.labels.needs_human)
@@ -562,6 +587,7 @@ class Publisher:
         return PublishResult(PublishOutcome.needs_human, reason or "needs human")
 
     def cleanup_terminal(self, ticket: Ticket, *, reason: str = "") -> PublishResult:
+        self._validate_terminal_cleanup(ticket)
         kind, number = self._label_target(ticket)
         if kind == "cr":
             self.provider.remove_change_request_label(self.ref, number, self.repo.labels.in_progress)
@@ -792,6 +818,22 @@ class Publisher:
             body_s = self._sanitize_text(body, is_title=False, secrets=secrets)
             commit_s = self._sanitize_text(commit_message, is_title=False, secrets=secrets)
             patch_set = self._coerce_patch(patch)
+            validation = validate_write(
+                ValidationContext(
+                    operation="retro",
+                    provider=self.provider,
+                    repo=self.repo,
+                    ref=self.ref,
+                    store=self.store,
+                    ticket=ticket,
+                    config=self.config,
+                    patch=patch_set,
+                    outbound_texts={"title": title_s, "body": body_s, "commit_message": commit_s},
+                    extra_secrets=secrets,
+                )
+            )
+            if not validation.ok:
+                return self._outcome_for_validation(validation.reasons)
             rejected = apply_retro_guard(patch_set.files)
             if rejected:
                 return PublishResult(
@@ -866,6 +908,144 @@ class Publisher:
                 import shutil
 
                 shutil.rmtree(clone_dir, ignore_errors=True)
+
+    def recover_create_cr(self, ticket: Ticket) -> PublishResult:
+        """Create only a missing Draft CR from a confirmed pre_push checkpoint.
+
+        This never runs Pi, reapplies a patch, or pushes a branch. It is used by
+        recovery_finalize after remote inspection proves the pushed head exists.
+        """
+        try:
+            pre = (ticket.payload or {}).get("pre_push") or {}
+            source_branch = str(pre.get("source_branch") or ticket.source_branch or "")
+            new_head = str(pre.get("new_head") or "")
+            base_branch = str(pre.get("base_branch") or ticket.target_branch or "main")
+            if not source_branch or not new_head:
+                raise PublicationRejected("incomplete pre_push checkpoint")
+            remote_head = self.provider.get_branch_head(self.ref, source_branch)
+            if remote_head != new_head:
+                return PublishResult(
+                    PublishOutcome.superseded,
+                    "checkpoint head is not present on the remote branch",
+                    branch=source_branch,
+                )
+            existing = self.provider.find_change_request_by_branch(
+                self.ref, source_branch, state="all"
+            )
+            if existing is not None:
+                generation = self.store.current_reset_generation(
+                    self.repo.key, "cr", str(existing.number)
+                )
+                if existing.state != "open" or existing.merged:
+                    self._update_ticket(ticket, cr_number=existing.number, status="done")
+                    return PublishResult(
+                        PublishOutcome.done,
+                        "change request already closed/merged",
+                        branch=source_branch,
+                        number=existing.number,
+                        head_sha=new_head,
+                    )
+                if not existing.draft:
+                    self._update_ticket(
+                        ticket,
+                        cr_number=existing.number,
+                        cr_reset_generation=generation,
+                        source_branch=source_branch,
+                        published_head_sha=new_head,
+                        published_at=utcnow(),
+                        head_sha=new_head,
+                        checkpoint="published",
+                    )
+                    try:
+                        self.provider.add_change_request_label(
+                            self.ref, existing.number, self.repo.labels.needs_human
+                        )
+                        self.provider.remove_change_request_label(
+                            self.ref, existing.number, self.repo.labels.in_progress
+                        )
+                    except Exception:
+                        pass
+                    return PublishResult(
+                        PublishOutcome.needs_human,
+                        "created change request is already non-draft",
+                        branch=source_branch,
+                        number=existing.number,
+                        head_sha=new_head,
+                    )
+                self._update_ticket(
+                    ticket,
+                    cr_number=existing.number,
+                    cr_reset_generation=generation,
+                    source_branch=source_branch,
+                    published_head_sha=new_head,
+                    published_at=utcnow(),
+                    head_sha=new_head,
+                    checkpoint="published",
+                )
+                return PublishResult(
+                    PublishOutcome.published,
+                    "existing change request adopted",
+                    branch=source_branch,
+                    number=existing.number,
+                    head_sha=new_head,
+                )
+            if ticket.kind != "issue":
+                return PublishResult(
+                    PublishOutcome.needs_human,
+                    "missing CR recovery for non-issue ticket requires operator review",
+                    branch=source_branch,
+                )
+            issue = self.provider.get_issue(self.ref, ticket.number)
+            validation = validate_write(
+                ValidationContext(
+                    operation="issue",
+                    provider=self.provider,
+                    repo=self.repo,
+                    ref=self.ref,
+                    store=self.store,
+                    ticket=ticket,
+                    config=self.config,
+                    issue=issue,
+                )
+            )
+            if not validation.ok:
+                return self._outcome_for_validation(validation.reasons)
+            secrets = self._all_secrets()
+            title_s = self._sanitize_text(
+                str(pre.get("title") or ticket.work_key), is_title=True, secrets=secrets
+            )
+            body_s = self._sanitize_text(str(pre.get("body") or ""), secrets=secrets)
+            cr = self.provider.create_change_request(
+                self.ref,
+                source_branch=source_branch,
+                target_branch=base_branch,
+                title=title_s,
+                body=body_s,
+                draft=True,
+            )
+            generation = self.store.current_reset_generation(
+                self.repo.key, "cr", str(cr.number)
+            )
+            self._update_ticket(
+                ticket,
+                cr_number=cr.number,
+                cr_reset_generation=generation,
+                source_branch=source_branch,
+                target_branch=base_branch,
+                published_head_sha=new_head,
+                published_at=utcnow(),
+                head_sha=new_head,
+                checkpoint="published",
+            )
+            return PublishResult(
+                PublishOutcome.published,
+                "missing Draft CR created from checkpoint",
+                branch=source_branch,
+                number=cr.number,
+                head_sha=new_head,
+            )
+        except Exception as exc:
+            return self._classify_exception(exc, checkpointed=True)
 
     # -------------------------------------------------------------------- ci-fix
     def _insert_ci_wait_ticket(self, ticket: Ticket, cr: ChangeRequest) -> None:
@@ -1075,6 +1255,7 @@ class Publisher:
         cr: ChangeRequest | None = None,
         checks: CheckSet | None = None,
     ) -> PublishResult:
+        checkpointed = False
         try:
             if cr is None:
                 if ticket.cr_number is None:
@@ -1108,6 +1289,7 @@ class Publisher:
                 )
             )
             if validation.ok:
+                checkpointed = True
                 self.provider.mark_ready_for_review(self.ref, cr.number)
                 return PublishResult(
                     PublishOutcome.done,
@@ -1167,7 +1349,7 @@ class Publisher:
                 )
             return self._outcome_for_validation(validation.reasons)
         except Exception as exc:
-            return self._classify_exception(exc, checkpointed=False)
+            return self._classify_exception(exc, checkpointed=checkpointed)
 
     # --------------------------------------------------------------------- reply
     def finalize_issue_reply(
@@ -1255,6 +1437,7 @@ class Publisher:
         expected_head_sha: str | None = None,
         cr: ChangeRequest | None = None,
     ) -> PublishResult:
+        checkpointed = False
         try:
             if event not in {"comment", "request_changes"}:
                 return PublishResult(
@@ -1308,7 +1491,10 @@ class Publisher:
                             head_sha=expected,
                         )
             marker = f"<!-- steward:review head={expected} -->" if expected else None
-            final_body = self._sanitize_text(body, expected_marker=marker)
+            server_enforced = "server_enforced_review_head" in getattr(
+                self.provider, "capabilities", frozenset()
+            )
+            final_body = self._sanitize_text(body, expected_marker=marker if server_enforced else None)
             sanitized_comments: list[ReviewComment] = []
             for comment in comments:
                 cleaned_body = self._sanitize_text(comment.body, is_title=False)
@@ -1324,15 +1510,34 @@ class Publisher:
                         body=cleaned_body,
                     )
                 )
+            comments_to_submit: Sequence[ReviewComment] = sanitized_comments
+            if not server_enforced:
+                # Gitea/GitLab flatten inline findings into a note. Assemble that
+                # final note here, then run the complete outbound sanitizer on
+                # the exact text the provider will receive (Invariant 12).
+                lines = [body, "", f"expected_head_sha: {expected or cr.head_sha}"]
+                if event == "request_changes":
+                    lines.append("Verdict: request_changes")
+                if sanitized_comments:
+                    lines.append("Findings:")
+                    for comment in sanitized_comments:
+                        lines.append(
+                            f"- {comment.path}:{comment.line} [{comment.severity}] {comment.body}"
+                        )
+                final_body = self._sanitize_text(
+                    "\n".join(lines), expected_marker=marker
+                )
+                comments_to_submit = ()
+            checkpointed = True
             self.provider.submit_change_request_review(
                 self.ref,
                 cr.number,
                 body=final_body,
                 expected_head_sha=expected or cr.head_sha,
                 event=event,
-                comments=sanitized_comments,
+                comments=comments_to_submit,
             )
-            if "server_enforced_review_head" not in getattr(self.provider, "capabilities", frozenset()):
+            if not server_enforced:
                 live = self.provider.get_change_request(self.ref, cr.number)
                 if live.head_sha != (expected or cr.head_sha):
                     note_body = self._sanitize_text(
@@ -1356,7 +1561,7 @@ class Publisher:
                 head_sha=expected or cr.head_sha,
             )
         except Exception as exc:
-            return self._classify_exception(exc, checkpointed=False)
+            return self._classify_exception(exc, checkpointed=checkpointed)
 
 
 __all__ = [

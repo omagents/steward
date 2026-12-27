@@ -144,7 +144,7 @@ def test_sandbox_profile_labels_mounts_env_and_modes(tmp_path: Path):
     assert "steward.state_dir_hash=" in text_argv
     assert "steward.ticket=" + ticket in text_argv
     assert "steward.role=pi" in text_argv
-    assert "scoped-token" in text_argv  # scoped proxy token only, passed as env
+    assert "scoped-token" not in text_argv  # scoped token comes from runner env, never argv
     assert "ghs_" not in text_argv
     assert "sk-" not in text_argv
     # daemon state dir is never mounted as a directory; only task workspace + read-only home + socket
@@ -533,3 +533,25 @@ def test_container_files_start_forwarder_only_when_socket_present():
     assert "COPY forwarder.sh" in containerfile
     assert "FROM " in containerfile
     assert "pi" in containerfile.lower()
+
+
+def test_pi_includes_steward_provider_model_and_container_no_new_privileges(tmp_path: Path):
+    agent = default_agent(model="gpt-5.4")
+    profile = make_profile(tmp_path, "podman", agent)
+    worker = PiRpcWorker(agent=agent, sandbox=profile, runner=FakeRunner())
+    argv = worker.build_argv(read_only=False)
+    assert argv[argv.index("--provider") + 1] == "steward"
+    assert argv[argv.index("--model") + 1] == "gpt-5.4"
+    container = profile.build_container_argv(
+        image=agent.image,
+        container_name="x",
+        workspace=tmp_path / "workspaces" / "task",
+        command=argv,
+        env={"STEWARD_MODEL_PROXY_TOKEN": "proxy-secret", "PATH": "/usr/bin"},
+        ticket="k",
+        role="pi",
+    )
+    assert "--security-opt=no-new-privileges" in container
+    assert "proxy-secret" not in " ".join(container)
+    assert "--env" in container
+    assert "STEWARD_MODEL_PROXY_TOKEN" in container

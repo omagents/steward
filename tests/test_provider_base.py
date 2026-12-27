@@ -953,3 +953,10 @@ def test_proxy_osv_route_rules(tmp_path: Path):
     finally:
         proxy.stop()
         upstream.stop()
+
+
+def test_neutralize_escapes_leading_slash_not_later_path_slash():
+    out = neutralize_outbound_commands('/label ~"group/sub"\n/approve https://example.com/a', provider_type="gitlab")
+    assert out.splitlines()[0] == '\\/label ~"group/sub"'
+    assert out.splitlines()[1] == '\\/approve https://example.com/a'
+    assert not out.splitlines()[0].startswith("/label")

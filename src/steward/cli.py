@@ -390,6 +390,13 @@ def cmd_ticket_reset(args: argparse.Namespace) -> int:
                                 file=sys.stderr,
                             )
                             return 1
+                if ticket.kind in {"issue", "reply"} and ticket.number is not None:
+                    issue = _live_issue(config, ticket)
+                    if issue is not None and (
+                        "steward:needs-human" in issue.labels or "steward:skip" in issue.labels
+                    ):
+                        print("remove issue stop labels before reset", file=sys.stderr)
+                        return 1
                 if reopen:
                     if ticket.kind not in {"issue", "janitor", "security"}:
                         print("--reopen-closed-cr requires a parent issue/janitor/security ticket", file=sys.stderr)
@@ -422,6 +429,14 @@ def cmd_ticket_reset(args: argparse.Namespace) -> int:
                         and not args.adopt_head
                     ):
                         print("live head differs from published head; pass --adopt-head <sha>", file=sys.stderr)
+                        return 1
+                if ticket.cr_number is None or reopen:
+                    target_id = str(ticket.number or ticket.work_key)
+                    current = store.current_reset_generation(
+                        ticket.repo_key, ticket.kind, target_id
+                    )
+                    if ticket.reset_generation != current:
+                        print("ticket belongs to an earlier reset generation", file=sys.stderr)
                         return 1
                 active = []
                 for other in store.list_tickets(repo_key=ticket.repo_key):
@@ -504,9 +519,21 @@ def cmd_ticket_reset(args: argparse.Namespace) -> int:
                 else:
                     target_id = str(ticket.number or ticket.work_key)
                     generation = store.next_reset_generation(ticket.repo_key, ticket.kind, target_id)
-                # clear stale needs-human notifications for prior generations
+                # Clear only needs-human notifications for this logical target
+                # (and the closed CR on reopen), including the named ticket.
                 for other in store.list_tickets(repo_key=ticket.repo_key):
-                    if other.notification_pending and other.work_key != ticket.work_key:
+                    if not other.notification_pending or other.status != "needs_human":
+                        continue
+                    if reopen:
+                        same_target = (
+                            (other.kind == ticket.kind and other.number == ticket.number)
+                            or (ticket.cr_number is not None and other.cr_number == ticket.cr_number)
+                        )
+                    elif ticket.cr_number is not None:
+                        same_target = other.cr_number == ticket.cr_number
+                    else:
+                        same_target = other.kind == ticket.kind and other.number == ticket.number
+                    if same_target:
                         store.update(replace(other, notification_pending=False))
                 print(f"reset accepted; new generation {generation}")
                 return 0
@@ -534,6 +561,9 @@ def cmd_ticket_adopt_head(args: argparse.Namespace) -> int:
                 provider_cfg = next(p for p in config.providers if p.name == repo.provider)
                 ref = build_repo_ref(provider_cfg, repo.url)
                 cr = provider.get_change_request(ref, args.cr)
+                if "steward:needs-human" in cr.labels or "steward:skip" in cr.labels:
+                    print("remove steward:needs-human/steward:skip labels before adopt-head", file=sys.stderr)
+                    return 1
                 if cr.state != "open":
                     print("adopt-head requires an open change request", file=sys.stderr)
                     return 1
@@ -563,8 +593,8 @@ def cmd_ticket_adopt_head(args: argparse.Namespace) -> int:
                     if t.status in {"queued", "running", "waiting_ci", "retry_wait", "interrupted"}:
                         print("adopt-head rejected: active ticket exists", file=sys.stderr)
                         return 1
-                    if t.status == "superseded" and not t.tracking_only:
-                        print("adopt-head rejected: superseded ticket exists", file=sys.stderr)
+                    if t.status == "superseded" and not t.tracking_only and t.kind not in {"ready", "review"}:
+                        print("adopt-head rejected: superseded parent/ci-fix ticket exists", file=sys.stderr)
                         return 1
                 previous = matching[0].published_head_sha
                 adoption_id = store.head_adoptions(
@@ -621,11 +651,13 @@ def cmd_memory(args: argparse.Namespace) -> int:
             elif args.command == "list":
                 entries = store.memory_list(pending=True if args.pending else False)
             elif args.command == "approve":
-                ok = store.memory_approve(args.id)
+                with acquire_lock(config.server.state_dir):
+                    ok = store.memory_approve(args.id)
                 print("approved" if ok else "not found")
                 return 0 if ok else 1
             elif args.command == "reject":
-                ok = store.memory_delete(args.id)
+                with acquire_lock(config.server.state_dir):
+                    ok = store.memory_delete(args.id)
                 print("rejected" if ok else "not found")
                 return 0 if ok else 1
             elif args.command == "export":

@@ -574,3 +574,25 @@ def test_job_trace_tail_and_404_none():
     assert provider.get_check_log(repo_ref(), check, max_lines=3).splitlines() == ["l8", "l9", "l10"]
     missing = Check(name="job", state="failed", bucket="fail", external_id="404", kind="job")
     assert provider.get_check_log(repo_ref(), missing) is None
+
+
+def test_label_mutations_use_put_resource_with_add_remove_fields():
+    router = Router()
+    calls = []
+
+    def put(req):
+        calls.append((req.url.path, json.loads(req.content)))
+        return httpx.Response(200, json={})
+
+    router.add("PUT", lambda r: r.url.path in {"/projects/o/r/issues/7", "/projects/o/r/merge_requests/8"}, put)
+    provider = make_provider(router)
+    provider.add_issue_label(repo_ref(), 7, "steward:ready")
+    provider.remove_issue_label(repo_ref(), 7, "steward:ready")
+    provider.add_change_request_label(repo_ref(), 8, "steward:in-progress")
+    provider.remove_change_request_label(repo_ref(), 8, "steward:in-progress")
+    assert calls == [
+        ("/projects/o/r/issues/7", {"add_labels": "steward:ready"}),
+        ("/projects/o/r/issues/7", {"remove_labels": "steward:ready"}),
+        ("/projects/o/r/merge_requests/8", {"add_labels": "steward:in-progress"}),
+        ("/projects/o/r/merge_requests/8", {"remove_labels": "steward:in-progress"}),
+    ]

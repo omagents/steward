@@ -860,3 +860,104 @@ def test_run_due_retry_wait_green_tracking_pending_and_kinds_filter(tmp_path: Pa
         assert store.get(retry_retro.work_key).status == "retry_wait"  # type: ignore[union-attr]
     finally:
         store.close()
+
+
+def test_reconcile_closes_failed_parent_and_waits_for_required_grace(tmp_path: Path):
+    cfg = make_config(tmp_path, [{"name": "r", "required_checks": ("test",), "waiting_ci_timeout_seconds": 60, "ready_grace_seconds": 60}])
+    repo = cfg.repos[0]
+    provider = FakeProvider()
+    provider.crs[1] = ChangeRequest(1, "T", "", "open", True, "steward/a", "main", "sha1", is_fork=False)
+    provider.checks[(1, "sha1")] = aggregate_checks([Check("test", "failure", "fail")], complete=True, required_checks=("test",))
+    store = make_store(tmp_path)
+    ref = make_ref(repo)
+    publisher = FakePublisher()
+    try:
+        parent = Ticket(
+            work_key="issue:failed-parent", provider="p", repo_key=repo.key, kind="issue", number=1,
+            cr_number=1, source_branch="steward/a", published_head_sha="sha1", published_at=utc(-10),
+            status="waiting_ci",
+        )
+        store.claim(parent)
+        reconcile_waiting_ci(cfg, {repo.key: provider}, store, {repo.key: ref}, publisher)
+        assert store.get(parent.work_key).status == "done"  # type: ignore[union-attr]
+
+        # Complete overall pass but required check does not pass -> not done, timeout applies.
+        provider.checks[(1, "sha1")] = aggregate_checks(
+            [Check("other", "success", "pass"), Check("test", "skipped", "skip")],
+            complete=True,
+            required_checks=("test",),
+        )
+        green_parent = Ticket(
+            work_key="ci-fix:required-parent", provider="p", repo_key=repo.key, kind="ci-fix", number=1,
+            cr_number=1, source_branch="steward/a", published_head_sha="sha1", published_at=utc(-10),
+            attempt=1, status="waiting_ci",
+        )
+        store.claim(green_parent)
+        reconcile_waiting_ci(cfg, {repo.key: provider}, store, {repo.key: ref}, publisher)
+        assert store.get(green_parent.work_key).status == "waiting_ci"  # type: ignore[union-attr]
+        store.update(replace(store.get(green_parent.work_key), published_at=utc(-100)))
+        reconcile_waiting_ci(cfg, {repo.key: provider}, store, {repo.key: ref}, publisher)
+        assert store.get(green_parent.work_key).status == "needs_human"  # type: ignore[union-attr]
+    finally:
+        store.close()
+
+
+def test_gitea_unexplained_update_is_allowed_only_when_content_hash_matches(tmp_path: Path):
+    from steward.validation import ValidationContext, validate_write
+
+    cfg = make_config(tmp_path, [{"name": "r"}])
+    repo = cfg.repos[0]
+    provider = FakeProvider()
+    issue = base_issue(7, labels=("steward:ready",))
+    provider.issue_by_number[7] = issue
+    provider.label_events[(7, "steward:ready")] = LabelEvent("evt", "steward:ready", "alice", "2026-01-01T00:00:00Z")
+    provider.edits[7] = EditProvenance(supported=False, unexplained_update=True)
+    ticket = Ticket(
+        work_key="issue:gitea", provider="p", repo_key=repo.key, kind="issue", number=7,
+        authorized_by="alice", authorized_at="2026-01-01T00:00:00Z",
+        authorized_content_hash=content_hash(issue.title, issue.body),
+    )
+    ctx = ValidationContext(
+        operation="issue", provider=provider, repo=repo, ref=make_ref(repo),
+        ticket=ticket, issue=issue,
+    )
+    assert validate_write(ctx).ok is True
+    changed = replace(issue, body="mutated")
+    ctx2 = ValidationContext(
+        operation="issue", provider=provider, repo=repo, ref=make_ref(repo),
+        ticket=ticket, issue=changed,
+    )
+    assert validate_write(ctx2).ok is False
+
+
+def test_closed_cr_supersedes_ready_and_review_siblings(tmp_path: Path):
+    cfg = make_config(tmp_path, [{"name": "r"}])
+    repo = cfg.repos[0]
+    provider = FakeProvider()
+    provider.crs[1] = ChangeRequest(1, "T", "", "closed", True, "steward/a", "main", "sha1", is_fork=False, merged=True)
+    store = make_store(tmp_path)
+    ref = make_ref(repo)
+    publisher = FakePublisher()
+    try:
+        parent = Ticket(
+            work_key="issue:closed-parent", provider="p", repo_key=repo.key, kind="issue", number=1,
+            cr_number=1, source_branch="steward/a", published_head_sha="sha1", published_at=utc(-10),
+            head_sha="sha1", status="waiting_ci",
+        )
+        store.claim(parent)
+        ready = Ticket(
+            work_key="ready:closed-parent", provider="p", repo_key=repo.key, kind="ready", number=1,
+            cr_number=1, source_branch="steward/a", head_sha="sha1", status="queued",
+        )
+        review = Ticket(
+            work_key="review:closed-parent", provider="p", repo_key=repo.key, kind="review", number=1,
+            cr_number=1, source_branch="steward/a", head_sha="sha1", status="queued",
+        )
+        assert store.claim(ready).outcome == "claimed"
+        assert store.claim(review).outcome == "claimed"
+        reconcile_waiting_ci(cfg, {repo.key: provider}, store, {repo.key: ref}, publisher)
+        assert store.get(parent.work_key).status == "done"  # type: ignore[union-attr]
+        assert store.get(ready.work_key).status == "superseded"  # type: ignore[union-attr]
+        assert store.get(review.work_key).status == "superseded"  # type: ignore[union-attr]
+    finally:
+        store.close()

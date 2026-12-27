@@ -221,6 +221,7 @@ class SandboxProfile:
             "--name",
             container_name,
             "--network=none",
+            "--security-opt=no-new-privileges",
             "--user",
             f"{self.agent.container_uid}:{self.agent.container_gid}",
             "--workdir",
@@ -252,8 +253,9 @@ class SandboxProfile:
                     f"type=bind,source={self.egress_socket_path},destination={self.agent.container_socket_path}",
                 ]
             )
-        for key, value in env.items():
-            argv.extend(["--env", f"{key}={value}"])
+        for key in env:
+            # Values come from the runner environment, never command argv.
+            argv.extend(["--env", key])
         argv.append(image)
         argv.extend(command)
         return argv
@@ -558,6 +560,7 @@ class WorkspaceManager:
                 "--name",
                 extract_name,
                 "--network=none",
+                "--security-opt=no-new-privileges",
                 "--read-only",
                 "--user",
                 f"{self.profile.agent.container_uid}:{self.profile.agent.container_gid}",

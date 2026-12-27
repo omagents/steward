@@ -213,8 +213,15 @@ class GitHubProvider(SCMProvider):
 
     def check_auth(self) -> ProviderUser:
         if self.auth_type == "github_app":
+            # /app requires the App JWT, not an installation access token.
+            response = self._http.get(
+                "/app",
+                headers={
+                    "Authorization": f"Bearer {self._create_app_jwt()}",
+                    "Accept": "application/vnd.github+json",
+                },
+            )
             self._ensure_installation_token()
-            response = self._request("GET", "/app")
             slug = response.json().get("slug")
             if not slug:
                 raise ProviderAuthError("GitHub App /app response missing slug")
@@ -453,12 +460,10 @@ class GitHubProvider(SCMProvider):
                     login = editor.get("login") if isinstance(editor, dict) else None
                     edits.append(IssueEdit(field="body", editor=login, edited_at=edited_at))
             if _after(last_edited_at, since):
-                if not matched_after or (has_previous and not matched_after):
+                # A truncated edit history can hide earlier non-writer edits even
+                # when one post-authorization edit is visible.
+                if has_previous or not matched_after or not body_nodes:
                     unexplained = True
-                if not body_nodes:
-                    unexplained = True
-            elif has_previous and _after(last_edited_at, since):
-                unexplained = True
         elif _after(updated_at, since):
             unexplained = True
 
@@ -894,6 +899,19 @@ class GitHubProvider(SCMProvider):
             else:
                 statuses = []
                 total_count = 0
+            if total_count > len(statuses):
+                try:
+                    statuses = self._get_list(
+                        f"{self._repo_path(repo)}/commits/{encrypted_ref}/status",
+                        params={"per_page": 100},
+                        list_key="statuses",
+                    )
+                except (ProviderRateLimitError, ProviderAuthError):
+                    raise
+                except ProviderError:
+                    complete = False
+            if total_count > len(statuses):
+                complete = False
             if total_count == 0:
                 statuses = []
             if "statuses" not in (status_data if isinstance(status_data, dict) else {}) and not isinstance(status_data, list):
