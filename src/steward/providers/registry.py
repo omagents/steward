@@ -35,6 +35,7 @@ def create_provider(
         "name": provider_config.name,
         "url": provider_config.url,
         "token": provider_config.token,
+        "auth_type": provider_config.auth_type,
         "api_url": provider_config.api_url,
         "client": client,
         "app_id": provider_config.app_id,

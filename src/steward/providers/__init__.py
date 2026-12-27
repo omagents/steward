@@ -15,8 +15,13 @@ from steward.providers.registry import (
     create_provider,
     register_provider,
 )
+from steward.providers.github import GitHubProvider
+
+if "github" not in PROVIDER_FACTORIES:
+    register_provider("github", GitHubProvider)
 
 __all__ = [
+    "GitHubProvider",
     "HttpxClient",
     "PROVIDER_FACTORIES",
     "ProviderAuthError",
