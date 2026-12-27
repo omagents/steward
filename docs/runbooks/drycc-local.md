@@ -87,3 +87,7 @@ repos:
 - 平台 CI 默认 job token（`GITHUB_TOKEN`/`CI_JOB_TOKEN`）必须只读，且启用 release tag 与默认分支保护；
 - 平台 CI runner 的凭据（DEV_REGISTRY 等）只放在平台 CI 侧并受人工审批保护，不放 Steward 机器；
 - 出现异常：对应仓库改回 `mode: observe` 或从 `repos` 移除；给在途 PR 打 `steward:needs-human`；必要时停 service、轮换 token。
+
+## 本地运行提示
+
+使用 `steward validate-config` 校验配置，`steward db migrate` 初始化状态库，`steward scan --once` 做只读发现，`steward run --once` 执行一轮受锁控制的任务。监听运行使用 `templates/systemd/steward.service`，并确保只有单个 writer 实例访问同一状态目录/数据库。

@@ -1,0 +1,1140 @@
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import json
+import os
+import time
+from contextlib import contextmanager
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Callable, Iterator
+
+from steward.config import Config, ProviderConfig, RepoConfig
+from steward.gitops import daemon_git_env
+from steward.maintenance import (
+    collect_janitor_candidates,
+    collect_security_findings,
+    is_triage_only_finding,
+    security_target,
+)
+from steward.model_proxy import ModelProxy
+from steward.models import Comment, Issue, LabelEvent, RepoRef
+from steward.pi_rpc import PiRpcWorker
+from steward.prompts import (
+    TEMPLATE_REQUIRED,
+    PromptTooLarge,
+    filter_authorized_comments,
+    load_template,
+    render_with_memory,
+    trim_utf8_bytes,
+)
+from steward.providers.base import ProviderError, ProviderRateLimitError, ProviderUnsupported
+from steward.providers.base import build_worker_env, write_pi_models_config
+from steward.providers.registry import build_repo_ref, create_provider
+from steward.publish import PublishResult, Publisher, parse_review_output
+from steward.reconcile import (
+    reconcile_waiting_ci,
+    run_due_retry_wait,
+)
+from steward.retro import run_retro_once
+from steward.sandbox import (
+    ProcessRunner,
+    SandboxProfile,
+    SandboxError,
+    WorkspaceManager,
+    worker_container_name,
+)
+from steward.scan import ScanItem, ScanResult, build_repo_refs, resolve_provider, scan as run_scan
+from steward.state import (
+    PublishOutcome,
+    RunSummary,
+    TicketStatus,
+    make_work_key,
+    protected_paths_touched,
+    transition,
+)
+from steward.store import Store, StoreMigrationError, Ticket, create_store, utcnow
+from steward.validation import DEFAULT_PROTECTED_PATHS, prepare_outbound_text
+
+
+class WriterLockError(RuntimeError):
+    pass
+
+
+class WriterLock:
+    def __init__(self, state_dir: str | os.PathLike[str]) -> None:
+        self.state_dir = Path(state_dir)
+        self.path = self.state_dir / "steward.lock"
+        self._fd: int | None = None
+
+    def acquire(self) -> None:
+        if self._fd is not None:
+            return
+        self.state_dir.mkdir(parents=True, exist_ok=True, mode=0o750)
+        fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            os.close(fd)
+            raise WriterLockError(f"another writer holds the lock: {self.path}") from exc
+        self._fd = fd
+
+    def release(self) -> None:
+        if self._fd is not None:
+            try:
+                fcntl.flock(self._fd, fcntl.LOCK_UN)
+            finally:
+                os.close(self._fd)
+                self._fd = None
+
+    def __enter__(self) -> "WriterLock":
+        self.acquire()
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        self.release()
+
+
+def acquire_lock(state_dir: str | os.PathLike[str]) -> WriterLock:
+    lock = WriterLock(state_dir)
+    lock.acquire()
+    return lock
+
+
+def _all_secrets(config: Config, provider: Any = None) -> list[str]:
+    values: set[str] = set()
+    if provider is not None and hasattr(provider, "active_secrets"):
+        try:
+            values.update(str(secret) for secret in provider.active_secrets() if secret)
+        except Exception:
+            pass
+    for prov in config.providers:
+        if getattr(prov, "token", None):
+            values.add(str(prov.token))
+        if getattr(prov, "private_key", None):
+            values.add(str(prov.private_key))
+    if getattr(config.egress_proxy, "model_upstream_token", None):
+        values.add(str(config.egress_proxy.model_upstream_token))
+    if getattr(config.storage, "postgres_dsn", None):
+        values.add(str(config.storage.postgres_dsn))
+    return sorted(values)
+
+
+def _worker_output_text(path: Any) -> str:
+    try:
+        raw = Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    stripped = raw.strip()
+    if stripped.startswith("{") or stripped.startswith("["):
+        return stripped
+    collected: list[str] = []
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            collected.append(line)
+            continue
+        if isinstance(event, dict):
+            for key in ("message", "text", "content", "result"):
+                value = event.get(key)
+                if isinstance(value, str) and value.strip():
+                    collected.append(value)
+                    break
+    return "\n".join(collected).strip() or stripped
+
+
+class StewardDaemon:
+    def __init__(
+        self,
+        config: Config,
+        *,
+        store: Store | None = None,
+        providers: Any = None,
+        publisher_factory: Callable[..., Any] | None = None,
+        workspace_factory: Callable[..., Any] | None = None,
+        worker_factory: Callable[..., Any] | None = None,
+        runner: Any = None,
+        podman_bin: str = "podman",
+        proxy: Any = None,
+    ) -> None:
+        self.config = config
+        self.store = store if store is not None else create_store(config, writer=True)
+        self.runner = runner if runner is not None else ProcessRunner()
+        self.podman_bin = podman_bin
+        if providers is None:
+            self.providers: dict[str, Any] = {}
+            for provider_cfg in config.providers:
+                self.providers[provider_cfg.name] = create_provider(provider_cfg)
+        elif isinstance(providers, dict):
+            self.providers = providers
+        else:
+            self.providers = {provider.name: provider for provider in providers}
+        self.refs = build_repo_refs(config)
+        self.publisher_factory = publisher_factory
+        self.workspace_factory = workspace_factory
+        self.worker_factory = worker_factory
+        self.proxy = proxy
+        self._started_proxy = False
+        self._publishers: dict[str, Any] = {}
+        self._workspaces: dict[str, Any] = {}
+        self._lock: WriterLock | None = None
+
+    # ------------------------------------------------------------------ helpers
+    def _provider(self, repo: RepoConfig) -> Any:
+        return resolve_provider(self.providers, repo)
+
+    def _publisher(self, repo: RepoConfig, provider: Any, ref: RepoRef) -> Any:
+        if repo.key not in self._publishers:
+            if self.publisher_factory is not None:
+                self._publishers[repo.key] = self.publisher_factory(
+                    config=self.config,
+                    provider=provider,
+                    repo=repo,
+                    ref=ref,
+                    store=self.store,
+                    runner=self.runner,
+                )
+            else:
+                self._publishers[repo.key] = Publisher(
+                    config=self.config,
+                    provider=provider,
+                    repo=repo,
+                    ref=ref,
+                    store=self.store,
+                    runner=self.runner,
+                    podman_bin=self.podman_bin,
+                )
+        return self._publishers[repo.key]
+
+    def _profile(self) -> SandboxProfile:
+        return SandboxProfile(
+            profile=self.config.agent.sandbox,
+            agent=self.config.agent,
+            state_dir=Path(self.config.server.state_dir),
+            workspace_root=Path(self.config.server.state_dir) / "workspaces",
+            egress_socket_path=Path(self.config.egress_proxy.socket_path),
+        )
+
+    def _workspace_manager(self, repo: RepoConfig, provider: Any, ref: RepoRef) -> Any:
+        if repo.key not in self._workspaces:
+            if self.workspace_factory is not None:
+                self._workspaces[repo.key] = self.workspace_factory(
+                    config=self.config,
+                    provider=provider,
+                    repo=repo,
+                    ref=ref,
+                    profile=self._profile(),
+                )
+            else:
+                self._workspaces[repo.key] = WorkspaceManager(
+                    config=self.config,
+                    provider=provider,
+                    repo=repo,
+                    ref=ref,
+                    profile=self._profile(),
+                    runner=self.runner,
+                    podman_bin=self.podman_bin,
+                )
+        return self._workspaces[repo.key]
+
+    def _worker(self) -> Any:
+        if self.worker_factory is not None:
+            return self.worker_factory(
+                agent=self.config.agent,
+                sandbox=self._profile(),
+                runner=self.runner,
+            )
+        return PiRpcWorker(agent=self.config.agent, sandbox=self._profile(), runner=self.runner)
+
+    def _ensure_proxy(self) -> Any:
+        if self.proxy is None:
+            if self.config.agent.sandbox != "podman" and not any(
+                repo.mode == "draft-pr" for repo in self.config.repos
+            ):
+                return None
+            self.proxy = ModelProxy(
+                self.config.egress_proxy,
+                agent_provider=self.config.agent.provider,
+                agent_model=self.config.agent.model,
+                api_protocol=self.config.agent.api_protocol,
+                token_ttl_seconds=self.config.agent.proxy_token_ttl_seconds,
+            )
+            self.proxy.start()
+            self._started_proxy = True
+        elif not self._started_proxy and hasattr(self.proxy, "start"):
+            try:
+                self.proxy.start()
+                self._started_proxy = True
+            except Exception:
+                pass
+        return self.proxy
+
+    def close(self) -> None:
+        if self.proxy is not None and self._started_proxy:
+            try:
+                self.proxy.stop()
+            except Exception:
+                pass
+            self._started_proxy = False
+        if self._lock is not None:
+            self._lock.release()
+            self._lock = None
+        try:
+            self.store.close()
+        except Exception:
+            pass
+
+    def __enter__(self) -> "StewardDaemon":
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        self.close()
+
+    # --------------------------------------------------------------------- scan
+    def scan(self, *, kinds: set[str] | None = None) -> ScanResult:
+        return run_scan(self.config, self.providers, self.store, kinds=kinds, refs=self.refs)
+
+    # --------------------------------------------------------------- main cycle
+    def _reap_orphans(self) -> list[str]:
+        if self.config.agent.sandbox != "podman":
+            return []
+        profile = self._profile()
+        result = self.runner.run(
+            [
+                self.podman_bin,
+                "ps",
+                "-aq",
+                "--filter",
+                "label=steward.managed=true",
+                "--filter",
+                f"label=steward.state_dir_hash={profile.state_dir_hash}",
+            ],
+            env=daemon_git_env(),
+            timeout=30,
+        )
+        ids = [
+            line.strip()
+            for line in result.stdout.decode("utf-8", errors="replace").splitlines()
+            if line.strip()
+        ]
+        if ids:
+            self.runner.run(
+                [self.podman_bin, "rm", "-f", *ids],
+                env=daemon_git_env(),
+                timeout=60,
+            )
+        return ids
+
+    def _reconcile_interrupted(self, kinds: set[str] | None = None) -> list[str]:
+        errors: list[str] = []
+        for ticket in self.store.list_tickets(status="interrupted"):
+            if kinds is not None and ticket.kind not in kinds and ticket.origin_kind not in kinds:
+                continue
+            try:
+                repo = self.config.repo_by_key(ticket.repo_key)
+            except Exception:
+                self.store.update_cas(replace(ticket, status="superseded", notification_pending=False), "interrupted")
+                continue
+            if repo.mode != "draft-pr":
+                continue
+            try:
+                provider = self._provider(repo)
+                ref = self.refs[repo.key]
+            except ProviderError as exc:
+                errors.append(f"{ticket.work_key}: {exc}")
+                continue
+            try:
+                cr = None
+                if ticket.cr_number is not None:
+                    cr = provider.get_change_request(ref, ticket.cr_number)
+                elif ticket.source_branch:
+                    cr = provider.find_change_request_by_branch(ref, ticket.source_branch, state="all")
+            except ProviderError as exc:
+                errors.append(f"{ticket.work_key}: {exc}")
+                continue
+            if cr is not None and (cr.state != "open" or cr.merged):
+                self.store.update_cas(replace(ticket, status="done", notification_pending=False), "interrupted")
+                continue
+            pre_push = (ticket.payload or {}).get("pre_push") if isinstance(ticket.payload, dict) else None
+            if ticket.checkpoint == "pre_push" and pre_push:
+                new_head = pre_push.get("new_head")
+                branch = pre_push.get("source_branch") or ticket.source_branch
+                try:
+                    remote_head = provider.get_branch_head(ref, branch)
+                except ProviderError as exc:
+                    errors.append(f"{ticket.work_key}: {exc}")
+                    continue
+                if remote_head == new_head and new_head:
+                    # Confirm CR identity or create the missing Draft CR from checkpoint.
+                    if cr is None and branch:
+                        try:
+                            cr = provider.find_change_request_by_branch(ref, branch, state="all")
+                        except ProviderError:
+                            cr = None
+                    if cr is None:
+                        try:
+                            cr = provider.create_change_request(
+                                ref,
+                                source_branch=branch,
+                                target_branch=pre_push.get("base_branch") or ticket.target_branch or "main",
+                                title=pre_push.get("title") or ticket.work_key,
+                                body=pre_push.get("body") or "",
+                                draft=True,
+                            )
+                        except ProviderRateLimitError as exc:
+                            self._schedule_recovery_retry(ticket, str(exc))
+                            continue
+                        except ProviderUnsupported as exc:
+                            attached = getattr(exc, "change_request", None)
+                            if attached is not None and getattr(attached, "number", None) is not None:
+                                cr = attached
+                            else:
+                                self.store.update_cas(
+                                    replace(ticket, status="needs_human", notification_pending=True), "interrupted"
+                                )
+                                continue
+                        except Exception:
+                            self.store.update_cas(
+                                replace(ticket, status="needs_human", notification_pending=True), "interrupted"
+                            )
+                            continue
+                    generation = self.store.current_reset_generation(repo.key, "cr", str(cr.number))
+                    new_status = (
+                        "waiting_ci"
+                        if ticket.kind in {"issue", "ci-fix", "security", "janitor", "retro"}
+                        else "done"
+                    )
+                    updated = self.store.update_cas(
+                        replace(
+                            ticket,
+                            cr_number=cr.number,
+                            cr_reset_generation=generation,
+                            source_branch=branch or ticket.source_branch,
+                            published_head_sha=new_head,
+                            published_at=utcnow(),
+                            head_sha=new_head,
+                            status=new_status,
+                            checkpoint="published",
+                            notification_pending=False,
+                        ),
+                        "interrupted",
+                    )
+                    continue
+                # Remote branch did not confirm checkpoint head: no confirmed remote progress.
+                self._no_remote_progress(ticket)
+                continue
+            if ticket.kind == "review" and cr is not None:
+                try:
+                    bot = provider.check_auth().login
+                    reviews = provider.list_change_request_reviews(ref, cr.number)
+                except ProviderError as exc:
+                    errors.append(f"{ticket.work_key}: {exc}")
+                    continue
+                marker = f"steward:review head={ticket.head_sha}"
+                if any(r.get("author") == bot and (r.get("head") == ticket.head_sha or marker in str(r.get("body") or "")) for r in reviews):
+                    self.store.update_cas(replace(ticket, status="done", notification_pending=False), "interrupted")
+                else:
+                    self._no_remote_progress(ticket)
+                continue
+            if ticket.kind == "reply" and ticket.number is not None:
+                try:
+                    bot = provider.check_auth().login
+                    comments = provider.list_issue_comments(ref, ticket.number)
+                except ProviderError as exc:
+                    errors.append(f"{ticket.work_key}: {exc}")
+                    continue
+                request_id = str((ticket.payload or {}).get("request_id") or "")
+                generation = ticket.reset_generation or int((ticket.payload or {}).get("reset_generation") or 0)
+                marker = f"<!-- steward:reply request={request_id} gen={generation} -->"
+                if any(c.author == bot and marker in c.body for c in comments):
+                    self.store.update_cas(replace(ticket, status="done", notification_pending=False), "interrupted")
+                else:
+                    self._no_remote_progress(ticket)
+                continue
+            if ticket.kind == "ready" and cr is not None:
+                if not cr.draft:
+                    self.store.update_cas(replace(ticket, status="done", notification_pending=False), "interrupted")
+                elif ticket.head_sha and cr.head_sha != ticket.head_sha:
+                    self.store.update_cas(replace(ticket, status="superseded", notification_pending=False), "interrupted")
+                else:
+                    self._no_remote_progress(ticket)
+                continue
+            if cr is not None and cr.head_sha not in {ticket.head_sha, ticket.published_head_sha}:
+                self.store.update_cas(replace(ticket, status="superseded", notification_pending=False), "interrupted")
+                continue
+            self._no_remote_progress(ticket)
+        return errors
+
+    def _schedule_recovery_retry(self, ticket: Ticket, reason: str = "") -> None:
+        new_count = ticket.retry_count + 1
+        if new_count >= ticket.max_retries:
+            self.store.update_cas(
+                replace(ticket, status="needs_human", retry_count=new_count, notification_pending=True),
+                "interrupted",
+            )
+            return
+        next_retry = _iso_time(time.time() + min(3600, 60 * (2 ** (new_count - 1))))
+        self.store.update_cas(
+            replace(
+                ticket,
+                status="retry_wait",
+                retry_count=new_count,
+                next_retry_at=next_retry,
+                checkpoint="recovery_finalize",
+            ),
+            "interrupted",
+        )
+
+    def _no_remote_progress(self, ticket: Ticket) -> None:
+        self._schedule_recovery_retry(ticket)
+
+    def _retry_pending_notifications(self) -> list[str]:
+        errors: list[str] = []
+        for ticket in self.store.list_tickets():
+            if not ticket.notification_pending:
+                continue
+            try:
+                repo = self.config.repo_by_key(ticket.repo_key)
+            except Exception:
+                self.store.update_cas(
+                    replace(ticket, status="superseded", notification_pending=False), ticket.status
+                )
+                continue
+            if repo.mode != "draft-pr":
+                continue
+            # Skip stale generation notifications whose watermark has advanced.
+            if ticket.cr_number is not None:
+                current = self.store.current_reset_generation(ticket.repo_key, "cr", str(ticket.cr_number))
+                if ticket.cr_reset_generation < current:
+                    self.store.update_cas(replace(ticket, notification_pending=False), ticket.status)
+                    continue
+            elif ticket.reset_generation > 0:
+                current = self.store.current_reset_generation(
+                    ticket.repo_key, ticket.kind, str(ticket.number or "")
+                )
+                if ticket.reset_generation < current:
+                    self.store.update_cas(replace(ticket, notification_pending=False), ticket.status)
+                    continue
+            try:
+                provider = self._provider(repo)
+                ref = self.refs[repo.key]
+                publisher = self._publisher(repo, provider, ref)
+                if ticket.status == "needs_human":
+                    publisher.mark_needs_human(ticket, reason="retry-notification")
+                else:
+                    if hasattr(publisher, "cleanup_terminal"):
+                        publisher.cleanup_terminal(ticket, reason="retry-notification")
+            except ProviderRateLimitError:
+                continue
+            except ProviderError as exc:
+                status = getattr(exc, "status_code", None)
+                if status not in {403, 404}:
+                    errors.append(f"{ticket.work_key}: {exc}")
+            except Exception as exc:
+                errors.append(f"{ticket.work_key}: {exc}")
+            self.store.update(replace(ticket, notification_pending=False))
+        return errors
+
+    def _ticket_from_item(self, item: ScanItem, repo: RepoConfig) -> Ticket:
+        payload = {**item.finding, "request_id": item.request_id, "period": item.period}
+        cr_number = item.number if item.kind in {"ci-fix", "ready", "review"} else None
+        return Ticket(
+            work_key=item.work_key,
+            provider=item.provider,
+            repo_key=item.repo_key,
+            kind=item.kind,
+            number=item.number,
+            cr_number=cr_number,
+            source_branch=item.source_branch,
+            target_branch=item.target_branch,
+            head_sha=item.head_sha,
+            attempt=item.attempt,
+            reset_generation=item.reset_generation,
+            cr_reset_generation=item.cr_reset_generation,
+            origin_kind=item.origin_kind,
+            authorized_by=item.authorized_by,
+            authorized_at=item.authorized_at,
+            authorization_event_id=item.authorization_event_id,
+            authorized_content_hash=item.authorized_content_hash,
+            max_retries=repo.max_retries,
+            status="queued",
+            payload=payload,
+        )
+
+    def _issue_from_payload(self, payload: dict[str, Any]) -> Issue:
+        data = payload.get("issue") or {}
+        return Issue(
+            number=int(data.get("number") or 0),
+            title=str(data.get("title") or ""),
+            body=str(data.get("body") or ""),
+            state=str(data.get("state") or "open"),
+            labels=tuple(data.get("labels") or ()),
+            author=str(data.get("author") or ""),
+            web_url=str(data.get("web_url") or ""),
+            updated_at=str(data.get("updated_at") or ""),
+        )
+
+    def _prompt_values_issue(
+        self,
+        article: Issue,
+        provider: Any,
+        ref: RepoRef,
+        repo: RepoConfig,
+        ticket: Ticket,
+    ) -> dict[str, Any]:
+        try:
+            comments = provider.list_issue_comments(ref, article.number)
+            event = LabelEvent(
+                ticket.authorization_event_id or "",
+                repo.labels.reply if ticket.kind == "reply" else repo.labels.ready,
+                ticket.authorized_by or "",
+                ticket.authorized_at or "",
+            )
+            filtered = filter_authorized_comments(comments, label_event=event, provider=provider, repo=ref)
+            comments_text = "\n".join(f"- {c.author}: {c.body}" for c in filtered[:50])
+        except Exception:
+            comments_text = ""
+        protected = ", ".join([*DEFAULT_PROTECTED_PATHS, *repo.protected_paths])
+        return {
+            "repo_url": repo.url,
+            "issue_number": str(article.number),
+            "issue_title": article.title,
+            "issue_body": article.body,
+            "comments": comments_text,
+            "protected_paths": protected,
+            "max_changed_lines": str(repo.max_changed_lines),
+            "language": repo.language,
+            "memory": "",
+        }
+
+    def _execute_item(
+        self,
+        item: ScanItem,
+        ticket: Ticket,
+        *,
+        reclaimed: bool = False,
+    ) -> PublishResult:
+        repo = self.config.repo_by_key(item.repo_key)
+        provider = self._provider(repo)
+        ref = self.refs[repo.key]
+        publisher = self._publisher(repo, provider, ref)
+
+        if item.kind == "ready":
+            result = publisher.finalize_ready(ticket)
+            if str(getattr(result.outcome, "value", result.outcome)) == "done":
+                for waiting in self.store.list_tickets(repo_key=repo.key, cr_number=ticket.cr_number, status="waiting_ci"):
+                    if waiting.tracking_only or waiting.kind in {"issue", "janitor", "security", "retro", "ci-fix"}:
+                        self.store.update(replace(waiting, status="done", notification_pending=False))
+            return result
+
+        if ticket.kind in {"issue", "security", "janitor"}:
+            try:
+                result_in_progress = publisher.mark_in_progress(ticket)
+                if str(getattr(result_in_progress.outcome, "value", result_in_progress.outcome)) == "superseded":
+                    return result_in_progress
+            except Exception:
+                pass
+
+        workspaces = self._workspace_manager(repo, provider, ref)
+        if ticket.kind == "review":
+            workspace = workspaces.prepare_empty_workspace(ticket.work_key) if hasattr(workspaces, "prepare_empty_workspace") else workspaces.prepare_workspace(ticket, repo, "", "main")
+        else:
+            base_branch = ticket.target_branch or "main"
+            checkout_ref = ticket.head_sha if ticket.kind == "ci-fix" else ""
+            workspace = workspaces.prepare_workspace(
+                ticket, repo, ticket.source_branch, base_branch, checkout_ref=checkout_ref
+            )
+
+        proxy = None
+        proxy_token = None
+        secrets = _all_secrets(self.config, provider)
+        worker_env: dict[str, str] = {"PATH": "/usr/local/bin:/usr/bin:/bin"}
+        if self.config.agent.sandbox == "podman" or self.proxy is not None:
+            try:
+                proxy = self._ensure_proxy()
+            except Exception:
+                proxy = None
+        if proxy is not None:
+            proxy_token = proxy.issue_token(routes={"model"})
+            try:
+                write_pi_models_config(
+                    Path(workspace) / "home",
+                    api_protocol=self.config.agent.api_protocol,
+                    model=self.config.agent.model,
+                    model_proxy_url=self.config.agent.model_proxy_url,
+                )
+            except Exception:
+                pass
+            worker_env = build_worker_env(
+                dict(os.environ),
+                container_sandbox_home=Path("/run/steward/home"),
+                role="pi",
+                model_proxy_url=self.config.agent.model_proxy_url,
+                proxy_token=proxy_token,
+                secret_values=secrets,
+                secret_names=[p for p in os.environ if "SECRET" in p or "TOKEN" in p or "KEY" in p],
+                agent_provider=self.config.agent.provider,
+                agent_model=self.config.agent.model,
+            )
+        elif self.config.agent.sandbox == "process":
+            worker_env = build_worker_env(
+                dict(os.environ),
+                container_sandbox_home=Path("/run/steward/home"),
+                role="pi",
+                model_proxy_url=self.config.agent.model_proxy_url,
+                proxy_token=None,
+                secret_values=secrets,
+                agent_provider=self.config.agent.provider,
+                agent_model=self.config.agent.model,
+            )
+
+        worker = self._worker()
+        try:
+            if ticket.kind == "review":
+                cr_number = ticket.cr_number or item.number
+                cr = provider.get_change_request(ref, cr_number)
+                diff = provider.get_change_request_diff(ref, cr_number, max_bytes=2_000_000)
+                diff_budget = max(0, repo.max_prompt_bytes - 8192)
+                _, diff_truncated = trim_utf8_bytes(diff.text, diff_budget)
+                if diff_truncated:
+                    ticket = self.store.update(replace(ticket, payload={**ticket.payload, "diff_truncated": True})) or ticket
+                values = {
+                    "repo_url": repo.url,
+                    "cr_number": str(cr_number),
+                    "head_sha": cr.head_sha,
+                    "diff": diff.text,
+                    "memory": "",
+                }
+                prompt = render_with_memory(
+                    load_template("pr_review.md"),
+                    values,
+                    TEMPLATE_REQUIRED["pr_review.md"],
+                    store=self.store,
+                    repo_key=repo.key,
+                    query=f"review {repo.key}",
+                    max_prompt_bytes=repo.max_prompt_bytes,
+                )
+                artifact_dir = Path(workspace) / "artifacts"
+                result = worker.run(workspace, prompt, artifact_dir, read_only=True, env=worker_env)
+                if result.budget_exceeded:
+                    return PublishResult(PublishOutcome.needs_human, "worker budget exceeded")
+                if result.timed_out or result.exit_code != 0:
+                    return PublishResult(PublishOutcome.needs_human, "review worker failed")
+                text_output = _worker_output_text(result.stdout_path)
+                verdict, summary_text, comments = parse_review_output(text_output, diff_truncated=diff_truncated)
+                body = summary_text or text_output[:4000]
+                return publisher.finalize_review(
+                    ticket, body=body, comments=comments, event=verdict, expected_head_sha=cr.head_sha, cr=cr
+                )
+            if ticket.kind == "reply":
+                issue = self._issue_from_payload(ticket.payload)
+                values = self._prompt_values_issue(issue, provider, ref, repo, ticket)
+                prompt = render_with_memory(
+                    load_template("issue_reply.md"),
+                    values,
+                    TEMPLATE_REQUIRED["issue_reply.md"],
+                    store=self.store,
+                    repo_key=repo.key,
+                    query=issue.title,
+                    max_prompt_bytes=repo.max_prompt_bytes,
+                )
+                artifact_dir = Path(workspace) / "artifacts"
+                result = worker.run(workspace, prompt, artifact_dir, read_only=True, env=worker_env)
+                if result.budget_exceeded:
+                    return PublishResult(PublishOutcome.needs_human, "worker budget exceeded")
+                if result.timed_out or result.exit_code != 0:
+                    return PublishResult(PublishOutcome.needs_human, "reply worker failed")
+                reply_text = _worker_output_text(result.stdout_path)
+                return publisher.finalize_issue_reply(ticket, body=reply_text, issue=issue)
+            if ticket.kind == "ci-fix":
+                cr = provider.get_change_request(ref, ticket.cr_number or item.number)
+                checks = provider.list_checks(
+                    ref,
+                    cr.head_sha,
+                    change_request_number=cr.number,
+                    required_checks=repo.required_checks,
+                    approval_gated_checks=repo.approval_gated_checks,
+                    non_blocking_checks=repo.non_blocking_checks,
+                )
+                failing = [check for check in checks.checks if check.bucket == "fail"]
+                logs: list[str] = []
+                for check in failing:
+                    log = provider.get_check_log(ref, check, max_lines=repo.max_log_lines)
+                    if log:
+                        logs.append(f"[{check.name}]\n{log}")
+                if not logs:
+                    return PublishResult(PublishOutcome.needs_human, "no CI log available for failing checks")
+                protected = ", ".join([*DEFAULT_PROTECTED_PATHS, *repo.protected_paths])
+                values = {
+                    "repo_url": repo.url,
+                    "cr_number": str(cr.number),
+                    "source_branch": cr.source_branch,
+                    "head_sha": cr.head_sha,
+                    "checks_summary": "; ".join(f"{c.name}:{c.bucket}" for c in checks.checks),
+                    "ci_log": "\n\n".join(logs),
+                    "protected_paths": protected,
+                    "max_changed_lines": str(repo.max_changed_lines),
+                    "memory": "",
+                }
+                prompt = render_with_memory(
+                    load_template("ci_fix.md"),
+                    values,
+                    TEMPLATE_REQUIRED["ci_fix.md"],
+                    store=self.store,
+                    repo_key=repo.key,
+                    query=cr.title,
+                    max_prompt_bytes=repo.max_prompt_bytes,
+                )
+                artifact_dir = Path(workspace) / "artifacts"
+                result = worker.run(workspace, prompt, artifact_dir, read_only=False, env=worker_env)
+                if result.budget_exceeded:
+                    return PublishResult(PublishOutcome.needs_human, "worker budget exceeded")
+                if result.timed_out or result.exit_code != 0:
+                    return PublishResult(PublishOutcome.needs_human, "ci-fix worker failed")
+                base_sha = getattr(workspaces, "last_base_sha", None) or cr.head_sha
+                patch = workspaces.extract_patch(
+                    workspace,
+                    base_sha,
+                    container_name=worker_container_name(workspace),
+                    ticket=ticket.work_key,
+                    role="extract",
+                )
+                text_output = _worker_output_text(result.stdout_path)
+                return publisher.finalize_ci_fix(ticket, patch=patch, body=text_output[:4000])
+            # issue / security / janitor
+            issue = self._issue_from_payload(ticket.payload)
+            values = self._prompt_values_issue(issue, provider, ref, repo, ticket)
+            template_name = "security_fix.md" if ticket.kind == "security" else (
+                "janitor.md" if ticket.kind == "janitor" else "issue_fix.md"
+            )
+            if ticket.kind == "security":
+                finding = ticket.payload.get("finding") or ticket.payload
+                values = {
+                    "repo_url": repo.url,
+                    "advisory_id": str(finding.get("advisory") or finding.get("advisory_id") or ""),
+                    "package": str(finding.get("package") or ""),
+                    "ecosystem": str(finding.get("ecosystem") or ""),
+                    "summary": str(finding.get("summary") or finding.get("description") or ""),
+                    "protected_paths": ", ".join([*DEFAULT_PROTECTED_PATHS, *repo.protected_paths]),
+                    "memory": "",
+                }
+            prompt = render_with_memory(
+                load_template(template_name),
+                values,
+                TEMPLATE_REQUIRED[template_name],
+                store=self.store,
+                repo_key=repo.key,
+                query=issue.title or repo.key,
+                max_prompt_bytes=repo.max_prompt_bytes,
+            )
+            artifact_dir = Path(workspace) / "artifacts"
+            result = worker.run(workspace, prompt, artifact_dir, read_only=False, env=worker_env)
+            if result.budget_exceeded:
+                return PublishResult(PublishOutcome.needs_human, "worker budget exceeded")
+            if result.timed_out or result.exit_code != 0:
+                return PublishResult(PublishOutcome.needs_human, "worker failed")
+            base_sha = getattr(workspaces, "last_base_sha", None) or "HEAD"
+            patch = workspaces.extract_patch(
+                workspace,
+                base_sha,
+                container_name=worker_container_name(workspace),
+                ticket=ticket.work_key,
+                role="extract",
+            )
+            text_output = _worker_output_text(result.stdout_path)
+            return publisher.finalize_primary(
+                ticket,
+                patch=patch,
+                issue=issue,
+                title=issue.title,
+                body=text_output[:4000] or f"Implements issue #{issue.number}",
+                commit_message=f"fix: address issue #{issue.number}",
+                source_branch=ticket.source_branch,
+                base_branch=ticket.target_branch or "main",
+            )
+        except PromptTooLarge as exc:
+            return PublishResult(PublishOutcome.needs_human, f"prompt too large: {exc}")
+        finally:
+            if proxy is not None and proxy_token:
+                try:
+                    proxy.revoke_token(proxy_token)
+                except Exception:
+                    pass
+            try:
+                if hasattr(workspaces, "cleanup_workspace"):
+                    workspaces.cleanup_workspace(workspace)
+            except Exception:
+                pass
+
+    def _discover_security_and_janitor(self, summary: RunSummary, *, kinds: set[str] | None = None) -> None:
+        if kinds is not None and not ({"security", "janitor"} & kinds):
+            return
+        runner = getattr(self, "discovery_runner", None)
+        if runner is None:
+            return
+        now_ts = time.time()
+        for repo in self.config.repos:
+            if repo.mode != "draft-pr":
+                continue
+            if kinds is None or "security" in kinds:
+                state = self.store.get_discovery_state(repo.key, "security") or {}
+                pending = list(state.get("pending_findings_json") or [])
+                last_at = state.get("last_discovery_at")
+                last_ts = None
+                if last_at:
+                    try:
+                        last_ts = datetime.fromisoformat(last_at.replace("Z", "+00:00")).timestamp()
+                    except ValueError:
+                        last_ts = None
+                due = last_ts is None or now_ts - last_ts >= repo.security.interval_hours * 3600
+                if not pending and due:
+                    try:
+                        workspace = self._workspace_manager(repo, self._provider(repo), self.refs[repo.key]).prepare_empty_workspace(
+                            f"discover-security-{repo.key}"
+                        )
+                    except Exception:
+                        workspace = Path(self.config.server.state_dir) / "discovery-workspace"
+                        workspace.mkdir(parents=True, exist_ok=True)
+                    outcome = collect_security_findings(
+                        repo,
+                        workspace,
+                        runner=runner,
+                        env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+                    )
+                    now_iso = utcnow()
+                    if outcome.status == "unavailable":
+                        self.store.update_discovery_state(
+                            repo.key,
+                            "security",
+                            last_discovery_at=now_iso,
+                            last_outcome="unavailable",
+                            pending_findings_json=[],
+                        )
+                        summary.errors.append(f"{repo.key} security discovery unavailable: {outcome.error}")
+                        pending = []
+                    else:
+                        pending = list(outcome.findings)
+                        self.store.update_discovery_state(
+                            repo.key,
+                            "security",
+                            last_discovery_at=now_iso,
+                            last_outcome=outcome.status,
+                            pending_findings_json=pending,
+                        )
+                remaining: list[dict[str, Any]] = []
+                for finding in pending:
+                    if not isinstance(finding, dict):
+                        continue
+                    if is_triage_only_finding(finding):
+                        target = security_target(finding)
+                        work_key = make_work_key("security", repo.key, target=target)
+                        if not self.store.has_work_key(work_key):
+                            self.store.claim(
+                                Ticket(
+                                    work_key=work_key,
+                                    provider=repo.provider,
+                                    repo_key=repo.key,
+                                    kind="security",
+                                    number=None,
+                                    status="needs_human",
+                                    payload={"triage_only": True, "finding": finding, "target": target},
+                                )
+                            )
+                        continue
+                    remaining.append(finding)
+                if remaining != pending:
+                    self.store.update_discovery_state(
+                        repo.key, "security", pending_findings_json=remaining
+                    )
+
+    def run_once(
+        self,
+        *,
+        kinds: set[str] | None = None,
+        now: float | None = None,
+    ) -> RunSummary:
+        lock = acquire_lock(self.config.server.state_dir)
+        self._lock = lock
+        summary = RunSummary()
+        try:
+            self._reap_orphans()
+            self.store.recover_expired(now)
+            summary.errors.extend(self._reconcile_interrupted(kinds))
+            summary.errors.extend(self._retry_pending_notifications())
+            reconcile_result = reconcile_waiting_ci(
+                self.config,
+                self.providers,
+                self.store,
+                self.refs,
+                publisher=self._publisher_for_ticket_factory(),
+                kinds=kinds,
+                now=now,
+            )
+            summary.errors.extend(reconcile_result.errors)
+            retry_result = run_due_retry_wait(
+                self.config,
+                self.providers,
+                self.store,
+                self.refs,
+                publisher=self._publisher_for_ticket_factory(),
+                kinds=kinds,
+                now=now,
+            )
+            summary.errors.extend(retry_result.errors)
+            retry_items = [item for item in retry_result.items if item.claimed]
+            summary.claimed += len(retry_items)
+
+            retro_enabled = self.config.retro.enabled and (kinds is None or "retro" in kinds)
+            if retro_enabled:
+                retro_summary = run_retro_once(
+                    self.config,
+                    self.providers,
+                    self.store,
+                    self._retro_workspaces(),
+                    self._retro_worker(),
+                    self._retro_publisher(),
+                    now=now,
+                )
+                summary.scanned += retro_summary.scanned
+                summary.claimed += retro_summary.claimed
+                summary.completed += retro_summary.completed
+                summary.needs_human += retro_summary.needs_human
+                summary.errors.extend(retro_summary.errors)
+
+            scan_kinds = None if kinds is None else {k for k in kinds if k != "retro"}
+            if kinds is None or scan_kinds:
+                scan_result = self.scan(kinds=scan_kinds)
+                summary.scanned += len(scan_result.items)
+                summary.errors.extend(scan_result.errors)
+                items_to_run: list[tuple[ScanItem, Ticket, bool]] = []
+                for item in retry_items:
+                    repo = self.config.repo_by_key(item.repo_key)
+                    existing = self.store.get(item.work_key)
+                    if existing is None:
+                        existing = self._ticket_from_item(item, repo)
+                    items_to_run.append((item, existing, True))
+                for item in scan_result.items:
+                    repo = self.config.repo_by_key(item.repo_key)
+                    if repo.mode == "observe":
+                        summary.observe += 1
+                        continue
+                    candidate = self._ticket_from_item(item, repo)
+                    claim = self.store.claim(candidate)
+                    if claim.outcome != "claimed" or claim.ticket is None:
+                        continue
+                    summary.claimed += 1
+                    items_to_run.append((item, claim.ticket, False))
+                for item, ticket, reclaimed in items_to_run:
+                    repo = self.config.repo_by_key(item.repo_key)
+                    if repo.mode != "draft-pr":
+                        continue
+                    run_id = self.store.add_run(ticket.work_key, kind=ticket.kind)
+                    try:
+                        result = self._execute_item(item, ticket, reclaimed=reclaimed)
+                    except Exception as exc:
+                        result = PublishResult(PublishOutcome.needs_human, f"{type(exc).__name__}: {exc}")
+                        summary.errors.append(f"{ticket.work_key}: {exc}")
+                    outcome = str(getattr(result.outcome, "value", result.outcome))
+                    status = transition(ticket.kind, outcome)
+                    latest = self.store.get(ticket.work_key) or ticket
+                    if status is not None:
+                        notification_pending = latest.notification_pending or outcome == "needs_human"
+                        self.store.update(replace(latest, status=status.value, notification_pending=notification_pending))
+                    self.store.finish_run(
+                        run_id,
+                        outcome=outcome,
+                        exit_code=0 if outcome in {"published", "done"} else 1,
+                        detail=getattr(result, "reason", ""),
+                    )
+                    if outcome in {"published", "done"}:
+                        summary.completed += 1
+                    elif outcome == "needs_human":
+                        summary.needs_human += 1
+                    elif outcome == "superseded":
+                        self.store.update(
+                            replace(self.store.get(ticket.work_key) or latest, status="superseded")
+                        )
+            self._discover_security_and_janitor(summary, kinds=kinds)
+            return summary
+        finally:
+            if self._lock is not None:
+                self._lock.release()
+                self._lock = None
+
+    def _publisher_for_ticket_factory(self) -> Any:
+        class _PublisherProxy:
+            def __init__(proxy_self) -> None:
+                proxy_self.outer = self
+
+            def mark_needs_human(proxy_self, ticket: Ticket, *, reason: str = "") -> Any:
+                repo = proxy_self.outer.config.repo_by_key(ticket.repo_key)
+                provider = proxy_self.outer._provider(repo)
+                ref = proxy_self.outer.refs[repo.key]
+                return proxy_self.outer._publisher(repo, provider, ref).mark_needs_human(ticket, reason=reason)
+
+            def cleanup_terminal(proxy_self, ticket: Ticket, *, reason: str = "") -> Any:
+                repo = proxy_self.outer.config.repo_by_key(ticket.repo_key)
+                provider = proxy_self.outer._provider(repo)
+                ref = proxy_self.outer.refs[repo.key]
+                return proxy_self.outer._publisher(repo, provider, ref).cleanup_terminal(ticket, reason=reason)
+
+        return _PublisherProxy()
+
+    def _retro_workspaces(self) -> Any:
+        repo = self.config.repo_by_key(self.config.retro.target_repo)
+        provider = self._provider(repo)
+        ref = self.refs[repo.key]
+        return self._workspace_manager(repo, provider, ref)
+
+    def _retro_worker(self) -> Any:
+        worker = self._worker()
+        if self.config.agent.sandbox == "podman" or self.proxy is not None:
+            proxy = self._ensure_proxy()
+            if proxy is not None and not getattr(worker, "default_env", None):
+                token = proxy.issue_token(routes={"model"})
+                worker.default_env = build_worker_env(
+                    dict(os.environ),
+                    container_sandbox_home=Path("/run/steward/home"),
+                    role="pi",
+                    model_proxy_url=self.config.agent.model_proxy_url,
+                    proxy_token=token,
+                    secret_values=_all_secrets(self.config),
+                    agent_provider=self.config.agent.provider,
+                    agent_model=self.config.agent.model,
+                )
+                worker._steward_proxy_token = token
+                worker._steward_proxy = proxy
+        return worker
+
+    def _retro_publisher(self) -> Any:
+        repo = self.config.repo_by_key(self.config.retro.target_repo)
+        provider = self._provider(repo)
+        ref = self.refs[repo.key]
+        return self._publisher(repo, provider, ref)
+
+    def run_forever(self) -> None:
+        while True:
+            try:
+                self.run_once()
+            except Exception:
+                pass
+            time.sleep(max(1, self.config.server.poll_interval_seconds))
+
+
+def _iso_time(timestamp: float) -> str:
+    return datetime.fromtimestamp(timestamp, timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+
+__all__ = [
+    "RunSummary",
+    "StewardDaemon",
+    "WriterLock",
+    "WriterLockError",
+    "acquire_lock",
+]

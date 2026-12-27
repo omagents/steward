@@ -105,3 +105,7 @@ repos:
 ## 라이선스
 
 MIT — [LICENSE](LICENSE) 참고.
+
+## 상태
+
+이 저장소에는 MVP 런타임, CLI, 공급자 어댑터, SQLite/PostgreSQL 저장소, Publisher, 샌드박스 Pi RPC 워커, 프롬프트/메모리 계층, retro 흐름 및 안전성 테스트가 구현되어 있습니다. 프로덕션 `draft-pr` 쓰기는 여전히 적대적 수용 테스트 스위트와 파일럿 go/no-go 체크리스트를 통과해야 합니다.

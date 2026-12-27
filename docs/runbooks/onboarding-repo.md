@@ -97,3 +97,7 @@ steward doctor --config ~/.config/steward/config.yaml
 - `mode: observe` 或从 `repos` 移除后重启；
 - 给 issue/PR 加 `steward:skip` 或 `steward:needs-human`；
 - 停止 service 或撤销/轮换 token。
+
+## 接入检查（已实现 CLI）
+
+完成 provider 与仓库配置后，依次执行 `steward db migrate`、`steward validate-config --config ...` 和 `steward doctor --config ...`；`doctor` 会校验 provider 认证、仓库检查/状态/日志读取能力、Actions workflow 默认权限、Pi CLI 隔离参数、schema 迁移状态与模型代理临时 socket。所有仓库初始使用 `mode: observe`，确认扫描结果后再切换 `draft-pr`。

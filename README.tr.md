@@ -105,3 +105,7 @@ Depoda şu anda onaylanmış tasarım belirtimi, uygulama planı ve kılavuzlar 
 ## Lisans
 
 MIT — bkz. [LICENSE](LICENSE).
+
+## Durum
+
+Bu depoda MVP çalışma zamanı, CLI, sağlayıcı bağdaştırıcıları, SQLite/PostgreSQL deposu, Publisher, sandboxed Pi RPC worker, prompt/bellek katmanı, retro akışı ve güvenlik testleri uygulanmıştır. Üretim `draft-pr` yazımları hâlâ saldırgan kabul test paketini ve pilot go/no-go kontrol listesini geçmek zorundadır.

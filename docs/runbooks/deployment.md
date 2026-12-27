@@ -248,3 +248,7 @@ Steward 不创建 CI workflow，也不执行仓库测试。每个接入的仓库
 - 单仓库停止：从 `config.yaml` 的 `repos` 移除，或加 `steward:skip` label；
 - 正在处理的 PR：加 `steward:needs-human`；
 - 轮换 token：更新环境变量后重启服务。
+
+## 已实现运行时命令
+
+当前实现提供 `steward validate-config`、`steward db migrate`、`steward doctor`、`steward scan --once [--kind ...]`、`steward run [--once]`、`steward retro --once`、`steward ticket list|reset|adopt-head` 与 `steward memory search|list|approve|reject|export`。`run` 与 `retro --once` 持有同一写锁；`scan --once` 只读；`draft-pr` 必须使用 `agent.sandbox: podman`，worker 通过 `--network=none` 与 daemon 侧 Unix socket 代理访问模型/OSV。

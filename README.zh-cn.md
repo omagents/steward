@@ -105,3 +105,7 @@ repos:
 ## 许可证
 
 MIT —— 详见 [LICENSE](LICENSE)。
+
+## 当前状态
+
+本仓库已实现 MVP 运行时、CLI、provider 适配器、SQLite/PostgreSQL 存储、Publisher、沙箱化 Pi RPC worker、提示词与记忆层、retro 流程及安全测试。生产环境的 `draft-pr` 写入仍需通过对抗验收测试套件与试点 go/no-go 清单。

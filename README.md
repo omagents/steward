@@ -105,3 +105,7 @@ The repository currently holds the approved design spec, implementation plan, an
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+## Status
+
+The MVP runtime, CLI, provider adapters, SQLite/PostgreSQL store, Publisher, sandboxed Pi RPC worker, prompt/memory layer, retro flow, and safety tests are implemented in this repository. Production `draft-pr` writes still require the adversarial acceptance suite and the pilot go/no-go checklist.

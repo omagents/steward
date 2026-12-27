@@ -60,3 +60,7 @@
 - revert 对应 merge commit；
 - 恢复 `prompts/`/`config/`/memory 到上一稳定版本；
 - 需要立即止损：所有仓库 `mode: observe`，停止 service。
+
+## 已实现 retro 命令
+
+使用 `steward retro --once`（与后台 daemon 共用写锁，执行前先停止 daemon）运行一次 retrospective；周期由确定性 UTC period work key 控制。retro 只能提交 `prompts/**`、`docs/**` 改动或 `approved=false` 的 pending memory；使用 `steward memory list --pending`、`steward memory approve --id <id>`、`steward memory reject --id <id>` 管理记忆，未批准记忆不会进入任何 prompt。

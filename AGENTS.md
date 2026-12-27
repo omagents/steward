@@ -22,9 +22,9 @@ Steward covers:
 
 ## Project Status
 
-This repository is currently in the **design and implementation-plan phase**. It contains the approved design spec, implementation plan, and runbooks; runtime code, `pyproject.toml`, tests, and CI workflows have not been added yet. Implementation starts from **Task 1** in `docs/plans/2026-12-27-steward-implementation.md`.
+The MVP implementation (Tasks 1–14) now exists in this repository: config/models/state, provider adapters, HTTP/egress proxy, SQLite/PostgreSQL store, prompts/memory, scanner/reconciler, sandbox/Pi RPC workspace, trusted Publisher, maintenance/retro, orchestrator/CLI, systemd template, and test suite (including the adversarial suite and gated real Podman integration test).
 
-Do not describe planned modules, commands, or safety guarantees as implemented until the corresponding task and its tests exist. Keep the website and README status accurate.
+Production `draft-pr` writes still require the adversarial acceptance suite and the pilot go/no-go checklist in `docs/runbooks/pilot-openstor.md`. Keep the website and README status accurate.
 
 ## Documentation Ownership
 
