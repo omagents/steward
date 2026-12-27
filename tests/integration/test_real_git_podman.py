@@ -64,6 +64,28 @@ def test_real_git_and_podman_sandbox_isolation_and_extraction(tmp_path: Path):
     )
     assert proc.returncode == 0, proc.stderr
 
+    network_probe = subprocess.run(
+        [
+            "podman", "run", "--rm", "--network=none", image,
+            "python3", "-c",
+            (
+                "import socket\n"
+                "failures = []\n"
+                "for host, port in [('1.1.1.1', 443), ('127.0.0.1', 9)]:\n"
+                "    try:\n"
+                "        socket.create_connection((host, port), timeout=2).close()\n"
+                "    except OSError:\n"
+                "        failures.append(host)\n"
+                "assert len(failures) == 2, failures\n"
+                "print('DIRECT_EGRESS_BLOCKED')"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert network_probe.returncode == 0, network_probe.stderr
+    assert "DIRECT_EGRESS_BLOCKED" in network_probe.stdout
+
     workspace = tmp_path / "task"
     repo = workspace / "repo"
     for sub in ("cache", "tmp", "home"):
@@ -80,10 +102,13 @@ def test_real_git_and_podman_sandbox_isolation_and_extraction(tmp_path: Path):
     hook = repo / ".git" / "hooks" / "pre-push"
     hook.write_text(f"#!/bin/sh\necho pwn > {marker}\n")
     hook.chmod(0o755)
-    _git(repo, "config", "core.fsmonitor", f"sh -c 'echo pwn > {marker}'")
     (repo / "README.md").write_text("changed\n")
     _git(repo, "add", "README.md")
     _git(repo, "commit", "-q", "-m", "worker change")
+    # Enable the hostile monitor only after all host-side worker setup. Any
+    # later marker creation must therefore come from extraction, not fixture setup.
+    _git(repo, "config", "core.fsmonitor", f"sh -c 'echo pwn > {marker}'")
+    assert not marker.exists()
     (repo / "tests").mkdir()
     (repo / "tests" / "test_new.py").write_text("def test_new(): assert True\n")
 

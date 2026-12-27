@@ -143,6 +143,8 @@ def extraction_shell_script(base_sha: str, *, git_dir: str = "/work/repo/.git", 
     config = " ".join(shlex.quote(part) for part in EXTRACTION_GIT_CONFIG)
     return (
         "set -eu\n"
+        ': "${GIT_OBJECT_DIRECTORY:=/tmp/objects}"\n'
+        'mkdir -p "$GIT_OBJECT_DIRECTORY"\n'
         'NO_BINARY=""\n'
         "if git diff -h 2>&1 | grep -q -- '--no-binary'; then NO_BINARY='--no-binary'; fi\n"
         f"{git} {config} read-tree {quoted_sha}\n"

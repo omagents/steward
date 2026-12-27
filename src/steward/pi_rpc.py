@@ -128,9 +128,13 @@ class PiRpcWorker:
 
         started = time.monotonic()
         try:
+            host_env = dict(worker_env)
+            # The daemon needs its own PATH to locate podman; worker_env PATH
+            # remains the minimal value used inside the container.
+            host_env["PATH"] = os.environ.get("PATH", worker_env.get("PATH", "/usr/bin:/bin"))
             result: CommandResult = self.runner.run(
                 argv,
-                env=worker_env,
+                env=host_env,
                 input_bytes=rpc_input,
                 timeout=self.agent.timeout_seconds,
                 max_stdout_bytes=self.agent.max_worker_output_bytes,

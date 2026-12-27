@@ -308,6 +308,7 @@ def test_extraction_runs_in_fresh_readonly_container_after_killing_c1(tmp_path: 
         assert needle in text_argv, needle
     assert "egress.sock" not in text_argv
     env = extract_call["env"]
+    assert env.get("PATH") == os.environ.get("PATH")
     assert env.get("GIT_INDEX_FILE") == "/tmp/index"
     assert env.get("GIT_OBJECT_DIRECTORY") == "/tmp/objects"
     assert env.get("GIT_ALTERNATE_OBJECT_DIRECTORIES") == "/work/repo/.git/objects"

@@ -547,7 +547,11 @@ class WorkspaceManager:
             # C1 must be gone before the fresh read-only extraction container runs.
             self.remove_container(c1_name)
             extract_env = extraction_container_env()
-            extract_env["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+            # PATH is needed to locate the host podman binary (e.g. Nix); the
+            # container receives its own image PATH separately.
+            extract_env["PATH"] = os.environ.get(
+                "PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+            )
             ticket_label = (
                 getattr(ticket, "work_key", None) if ticket is not None else None
             ) or (str(ticket) if ticket is not None else str(workspace.name))
