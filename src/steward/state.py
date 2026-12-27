@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import fnmatch
 import re
+from dataclasses import dataclass, field
 from enum import Enum
-from typing import Iterable, Literal
+from typing import Any, Iterable, Literal
 
 
 class TicketStatus(str, Enum):
@@ -222,3 +223,23 @@ def protected_paths_touched(
         if any(fnmatch.fnmatchcase(path, pattern) for pattern in patterns):
             touched.append(raw_path)
     return touched
+
+
+@dataclass
+class RunSummary:
+    scanned: int = 0
+    claimed: int = 0
+    completed: int = 0
+    needs_human: int = 0
+    observe: int = 0
+    errors: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "scanned": self.scanned,
+            "claimed": self.claimed,
+            "completed": self.completed,
+            "needs_human": self.needs_human,
+            "observe": self.observe,
+            "errors": list(self.errors),
+        }

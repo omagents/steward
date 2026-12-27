@@ -769,6 +769,104 @@ class Publisher:
 
                 shutil.rmtree(clone_dir, ignore_errors=True)
 
+    def finalize_retro(
+        self,
+        ticket: Ticket,
+        *,
+        patch: PatchSet | str | None = None,
+        title: str = "Retrospective proposals",
+        body: str = "Automated retrospective proposal.",
+        commit_message: str = "docs: apply retrospective proposal",
+        base_branch: str | None = None,
+        source_branch: str | None = None,
+    ) -> PublishResult:
+        clone_dir: Path | None = None
+        checkpointed = False
+        try:
+            from steward.retro import apply_retro_guard
+
+            base_branch = base_branch or ticket.target_branch or "main"
+            source_branch = source_branch or ticket.source_branch or f"steward/retro-{int(time.time())}"
+            secrets = self._all_secrets()
+            title_s = self._sanitize_text(title, is_title=True, secrets=secrets)
+            body_s = self._sanitize_text(body, is_title=False, secrets=secrets)
+            commit_s = self._sanitize_text(commit_message, is_title=False, secrets=secrets)
+            patch_set = self._coerce_patch(patch)
+            rejected = apply_retro_guard(patch_set.files)
+            if rejected:
+                return PublishResult(
+                    PublishOutcome.needs_human,
+                    f"retro guard rejected paths: {', '.join(rejected)}",
+                )
+            reasons = validate_patch_for_publication(
+                patch_set, repo=self.repo, ticket_kind="retro", secrets=secrets
+            )
+            if reasons:
+                return PublishResult(PublishOutcome.needs_human, "; ".join(reasons))
+            if self.provider.get_branch_head(self.ref, source_branch) is not None:
+                return PublishResult(PublishOutcome.superseded, "retro branch already exists", branch=source_branch)
+            clone_dir = self.prepare_publish_clone(ticket, base_branch=base_branch, branch=source_branch)
+            new_head = self._apply_commit_verify(clone_dir, patch_set, base_branch, commit_s)
+            pre_payload = {
+                **ticket.payload,
+                "pre_push": {
+                    "title": title_s,
+                    "body": body_s,
+                    "base_branch": base_branch,
+                    "source_branch": source_branch,
+                    "new_head": new_head,
+                    "commit_message": commit_s,
+                    "patch_files": list(patch_set.files),
+                },
+            }
+            ticket = self._update_ticket(
+                ticket,
+                source_branch=source_branch,
+                target_branch=base_branch,
+                checkpoint="pre_push",
+                payload=pre_payload,
+            )
+            checkpointed = True
+            self._push(clone_dir, source_branch, expected_remote_head=None)
+            ticket = self._update_ticket(
+                ticket,
+                published_head_sha=new_head,
+                published_at=utcnow(),
+                head_sha=new_head,
+            )
+            cr = self.provider.create_change_request(
+                self.ref,
+                source_branch=source_branch,
+                target_branch=base_branch,
+                title=title_s,
+                body=body_s,
+                draft=True,
+            )
+            ticket = self._persist_created_cr(
+                ticket,
+                cr,
+                new_head,
+                source_branch=source_branch,
+                base_branch=base_branch,
+                title=title_s,
+                body=body_s,
+                payload=pre_payload,
+            )
+            return PublishResult(
+                PublishOutcome.published,
+                "",
+                branch=source_branch,
+                number=cr.number,
+                head_sha=new_head,
+            )
+        except Exception as exc:
+            return self._classify_exception(exc, checkpointed=checkpointed)
+        finally:
+            if clone_dir is not None:
+                import shutil
+
+                shutil.rmtree(clone_dir, ignore_errors=True)
+
     # -------------------------------------------------------------------- ci-fix
     def _insert_ci_wait_ticket(self, ticket: Ticket, cr: ChangeRequest) -> None:
         generation = self.store.current_reset_generation(self.repo.key, "cr", str(cr.number))
