@@ -159,3 +159,32 @@ def neutralize_outbound_commands(
         if compiled.search(normalized):
             raise OutboundSanitizationError("raw configured chat-ops pattern remains after neutralization")
     return normalized
+
+
+_ANSI_ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
+_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_ENV_LINE = re.compile(r"^[A-Z][A-Z0-9_]*=")
+
+
+def sanitize_ci_log(
+    text: str,
+    *,
+    secret_values: Sequence[str] = (),
+    max_lines: int = 300,
+) -> str:
+    cleaned = _ANSI_ESCAPE.sub("", text or "")
+    cleaned = cleaned.replace("\r\n", "\n").replace("\r", "\n")
+    cleaned = _CONTROL_CHARS.sub("", cleaned)
+    cleaned = sanitize_error(cleaned, secret_values, max_length=10**9)
+    lines: list[str] = []
+    for line in cleaned.splitlines():
+        stripped = line.strip()
+        if _ENV_LINE.match(stripped):
+            lines.append("[environment line redacted]")
+            continue
+        lines.append(line)
+    if max_lines > 0:
+        lines = lines[-max_lines:]
+    else:
+        lines = []
+    return "\n".join(lines)
