@@ -56,7 +56,12 @@ from steward.state import (
     transition,
 )
 from steward.store import Store, StoreMigrationError, Ticket, create_store, utcnow
-from steward.validation import DEFAULT_PROTECTED_PATHS, prepare_outbound_text
+from steward.validation import (
+    DEFAULT_PROTECTED_PATHS,
+    ValidationContext,
+    prepare_outbound_text,
+    validate_write,
+)
 
 
 class WriterLockError(RuntimeError):
@@ -378,13 +383,91 @@ class StewardDaemon:
                         except ProviderError:
                             cr = None
                     if cr is None:
+                        secrets = _all_secrets(self.config, provider)
+                        try:
+                            title_s = prepare_outbound_text(
+                                str(pre_push.get("title") or ticket.work_key),
+                                provider_type=str(getattr(provider, "type_name", "github")),
+                                is_title=True,
+                                deny_patterns=getattr(repo, "chatops_deny_patterns", ()),
+                                secrets=secrets,
+                            )
+                            body_s = prepare_outbound_text(
+                                str(pre_push.get("body") or ""),
+                                provider_type=str(getattr(provider, "type_name", "github")),
+                                is_title=False,
+                                deny_patterns=getattr(repo, "chatops_deny_patterns", ()),
+                                secrets=secrets,
+                            )
+                        except Exception:
+                            self.store.update_cas(
+                                replace(ticket, status="needs_human", notification_pending=True),
+                                "interrupted",
+                            )
+                            continue
+                        if ticket.kind == "issue":
+                            try:
+                                issue = provider.get_issue(ref, ticket.number)
+                            except ProviderError as exc:
+                                errors.append(f"{ticket.work_key}: {exc}")
+                                continue
+                            validation = validate_write(
+                                ValidationContext(
+                                    operation="issue",
+                                    provider=provider,
+                                    repo=repo,
+                                    ref=ref,
+                                    store=self.store,
+                                    ticket=ticket,
+                                    config=self.config,
+                                    issue=issue,
+                                )
+                            )
+                            if not validation.ok:
+                                reasons = " ".join(validation.reasons).lower()
+                                status = (
+                                    "superseded"
+                                    if any(
+                                        m in reasons
+                                        for m in (
+                                            "authorization",
+                                            "label",
+                                            "non-writer",
+                                            "unexplained",
+                                            "content changed",
+                                            "stop label",
+                                            "not open",
+                                        )
+                                    )
+                                    else "needs_human"
+                                )
+                                self.store.update_cas(
+                                    replace(ticket, status=status, notification_pending=status == "needs_human"),
+                                    "interrupted",
+                                )
+                                continue
+                        if ticket.kind == "ci-fix":
+                            checks = provider.list_checks(
+                                ref,
+                                new_head,
+                                change_request_number=ticket.cr_number or None,
+                                required_checks=repo.required_checks,
+                                approval_gated_checks=repo.approval_gated_checks,
+                                non_blocking_checks=repo.non_blocking_checks,
+                            )
+                            if not checks.complete or checks.overall_bucket != "fail":
+                                self.store.update_cas(
+                                    replace(ticket, status="needs_human", notification_pending=True),
+                                    "interrupted",
+                                )
+                                continue
                         try:
                             cr = provider.create_change_request(
                                 ref,
                                 source_branch=branch,
                                 target_branch=pre_push.get("base_branch") or ticket.target_branch or "main",
-                                title=pre_push.get("title") or ticket.work_key,
-                                body=pre_push.get("body") or "",
+                                title=title_s,
+                                body=body_s,
                                 draft=True,
                             )
                         except ProviderRateLimitError as exc:
@@ -494,10 +577,12 @@ class StewardDaemon:
     def _no_remote_progress(self, ticket: Ticket) -> None:
         self._schedule_recovery_retry(ticket)
 
-    def _retry_pending_notifications(self) -> list[str]:
+    def _retry_pending_notifications(self, kinds: set[str] | None = None) -> list[str]:
         errors: list[str] = []
         for ticket in self.store.list_tickets():
             if not ticket.notification_pending:
+                continue
+            if kinds is not None and ticket.kind not in kinds and ticket.origin_kind not in kinds:
                 continue
             try:
                 repo = self.config.repo_by_key(ticket.repo_key)
@@ -514,9 +599,9 @@ class StewardDaemon:
                 if ticket.cr_reset_generation < current:
                     self.store.update_cas(replace(ticket, notification_pending=False), ticket.status)
                     continue
-            elif ticket.reset_generation > 0:
+            else:
                 current = self.store.current_reset_generation(
-                    ticket.repo_key, ticket.kind, str(ticket.number or "")
+                    ticket.repo_key, ticket.kind, str(ticket.number or ticket.work_key)
                 )
                 if ticket.reset_generation < current:
                     self.store.update_cas(replace(ticket, notification_pending=False), ticket.status)
@@ -966,7 +1051,7 @@ class StewardDaemon:
             self._reap_orphans()
             self.store.recover_expired(now)
             summary.errors.extend(self._reconcile_interrupted(kinds))
-            summary.errors.extend(self._retry_pending_notifications())
+            summary.errors.extend(self._retry_pending_notifications(kinds))
             reconcile_result = reconcile_waiting_ci(
                 self.config,
                 self.providers,
@@ -1018,6 +1103,15 @@ class StewardDaemon:
                     existing = self.store.get(item.work_key)
                     if existing is None:
                         existing = self._ticket_from_item(item, repo)
+                    if existing.status == "running":
+                        lease_seconds = max(60, self.config.agent.timeout_seconds) + 300
+                        existing = self.store.update(
+                            replace(
+                                existing,
+                                owner=existing.owner or f"steward-{os.getpid()}",
+                                lease_expires_at=_iso_time(time.time() + lease_seconds),
+                            )
+                        ) or existing
                     items_to_run.append((item, existing, True))
                 for item in scan_result.items:
                     repo = self.config.repo_by_key(item.repo_key)
@@ -1029,7 +1123,16 @@ class StewardDaemon:
                     if claim.outcome != "claimed" or claim.ticket is None:
                         continue
                     summary.claimed += 1
-                    items_to_run.append((item, claim.ticket, False))
+                    lease_seconds = max(60, self.config.agent.timeout_seconds) + 300
+                    running_ticket = self.store.update(
+                        replace(
+                            claim.ticket,
+                            status="running",
+                            owner=f"steward-{os.getpid()}",
+                            lease_expires_at=_iso_time(time.time() + lease_seconds),
+                        )
+                    ) or claim.ticket
+                    items_to_run.append((item, running_ticket, False))
                 for item, ticket, reclaimed in items_to_run:
                     repo = self.config.repo_by_key(item.repo_key)
                     if repo.mode != "draft-pr":

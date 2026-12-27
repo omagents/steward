@@ -139,7 +139,7 @@ class FakeProvider(SCMProvider):
         raise ProviderError("missing issue")
 
     def get_issue_label_event(self, repo, number, label):
-        return self.label_events.get((number, label))
+        return getattr(self, "label_events", {}).get((number, label))
 
     def get_issue_edit_provenance(self, repo, number, *, since):
         return EditProvenance(supported=True)
@@ -515,7 +515,11 @@ def test_reconcile_interrupted_recovers_remote_progress_and_no_progress(tmp_path
     provider.reconcile_read_failure = True
     provider.reconcile_fail_number = 3
     # no-remote-progress reply -> retry_wait retry_count 1
-    provider.issues = [Issue(10, "Issue", "Body", "open", ("steward:reply",), "alice", updated_at=utc(0))]
+    provider.issues = [
+        Issue(7, "Fix", "Body", "open", ("steward:ready",), "alice", updated_at=utc(0)),
+        Issue(10, "Issue", "Body", "open", ("steward:reply",), "alice", updated_at=utc(0)),
+    ]
+    provider.label_events[(7, "steward:ready")] = LabelEvent("evt1", "steward:ready", "alice", "2026-01-02T00:00:00Z")
     store.claim(Ticket(
         work_key="reply:noprogress", provider="p", repo_key=repo_key, kind="reply", number=10,
         status="interrupted", payload={"request_id": "evt1"},

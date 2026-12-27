@@ -1311,8 +1311,19 @@ class Publisher:
             final_body = self._sanitize_text(body, expected_marker=marker)
             sanitized_comments: list[ReviewComment] = []
             for comment in comments:
-                cleaned = self._sanitize_text(comment.body, is_title=False)
-                sanitized_comments.append(replace(comment, body=cleaned))
+                cleaned_body = self._sanitize_text(comment.body, is_title=False)
+                cleaned_path = self._sanitize_text(comment.path, is_title=True)
+                cleaned_severity = self._sanitize_text(comment.severity or "info", is_title=True)
+                cleaned_side = comment.side if comment.side in {"LEFT", "RIGHT"} else "RIGHT"
+                sanitized_comments.append(
+                    replace(
+                        comment,
+                        path=cleaned_path,
+                        severity=cleaned_severity,
+                        side=cleaned_side,
+                        body=cleaned_body,
+                    )
+                )
             self.provider.submit_change_request_review(
                 self.ref,
                 cr.number,
