@@ -1,0 +1,843 @@
+from __future__ import annotations
+
+import fnmatch
+import ipaddress
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+from urllib.parse import urlparse
+
+import yaml
+
+API_PROTOCOLS = ("openai-completions", "openai-responses", "anthropic-messages")
+SANDBOX_PROFILES = ("podman", "process")
+MODES = ("observe", "draft-pr")
+
+
+class ConfigError(Exception):
+    pass
+
+
+def _is_loopback(host: str | None) -> bool:
+    if not host:
+        return False
+    lowered = host.lower()
+    if lowered == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(lowered).is_loopback
+    except ValueError:
+        return False
+
+
+def _validate_url(url: str, *, label: str, allow_path: bool = True) -> None:
+    try:
+        parsed = urlparse(url)
+    except Exception as exc:  # pragma: no cover - urlparse is permissive
+        raise ConfigError(f"{label} is not a valid URL: {url!r}") from exc
+    if parsed.scheme not in {"http", "https"}:
+        raise ConfigError(f"{label} must use http or https: {url!r}")
+    if not parsed.hostname:
+        raise ConfigError(f"{label} must include a host: {url!r}")
+    if parsed.scheme != "https" and not _is_loopback(parsed.hostname):
+        raise ConfigError(f"{label} must use HTTPS for non-loopback hosts: {url!r}")
+    if parsed.username or parsed.password:
+        raise ConfigError(f"{label} must not embed credentials")
+    if not allow_path and parsed.path not in {"", "/"}:
+        raise ConfigError(f"{label} must be origin-only (no path): {url!r}")
+    if parsed.query or parsed.fragment:
+        raise ConfigError(f"{label} must not include query or fragment")
+
+
+def _reject_unknown(mapping: Mapping[str, Any], allowed: set[str], where: str) -> None:
+    if not isinstance(mapping, Mapping):
+        raise ConfigError(f"{where} must be a mapping")
+    unknown = sorted(set(mapping) - allowed)
+    if unknown:
+        raise ConfigError(f"unknown {where} field(s): {', '.join(unknown)}")
+
+
+def _resolve_secret(value: Any, env: Mapping[str, str], *, label: str, warnings: list[str]) -> str:
+    if not isinstance(value, str) or not value:
+        raise ConfigError(f"{label} must be a non-empty secret reference")
+    if value.startswith("env:"):
+        name = value[4:]
+        if not name:
+            raise ConfigError(f"{label} env reference must name a variable")
+        resolved = env.get(name)
+        if not resolved:
+            raise ConfigError(f"{label} references unset environment variable {name}")
+        return resolved
+    if value.startswith("file:"):
+        path = Path(value[5:]).expanduser()
+        try:
+            content = path.read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            raise ConfigError(f"{label} references unreadable file {path}: {exc}") from exc
+        if not content:
+            raise ConfigError(f"{label} file {path} is empty")
+        return content
+    warnings.append(f"{label} uses a literal secret; prefer env: or file: references")
+    return value
+
+
+@dataclass(frozen=True)
+class ProviderConfig:
+    name: str
+    type: str
+    url: str
+    auth_type: str = "token"
+    token: str | None = field(default=None, repr=False)
+    app_id: int | None = None
+    installation_id: int | None = None
+    private_key: str | None = field(default=None, repr=False)
+    wip_prefixes: tuple[str, ...] = ("WIP: ", "[WIP] ")
+    min_version: str | None = None
+    api_url: str | None = None
+
+    @property
+    def host(self) -> str:
+        return (urlparse(self.url).hostname or "").lower()
+
+
+@dataclass(frozen=True)
+class LabelConfig:
+    ready: str = "steward:ready"
+    reply: str = "steward:reply"
+    replied: str = "steward:replied"
+    in_progress: str = "steward:in-progress"
+    needs_human: str = "steward:needs-human"
+    skip: str = "steward:skip"
+
+
+@dataclass(frozen=True)
+class SecurityConfig:
+    ecosystem: str = ""
+    feeds: tuple[str, ...] = ("osv",)
+    interval_hours: int = 168
+    unavailable_backoff_hours: int = 6
+    allow_lockfile_changes: bool = False
+
+
+@dataclass(frozen=True)
+class RepoConfig:
+    url: str
+    provider: str
+    language: str = ""
+    mode: str = "observe"
+    review: bool = False
+    review_draft: bool = False
+    allowed_authors: tuple[str, ...] = ()
+    slop_gate: str = "none"
+    security: SecurityConfig = field(default_factory=SecurityConfig)
+    janitor: bool = False
+    janitor_interval_hours: int = 168
+    janitor_unavailable_backoff_hours: int = 6
+    protected_paths: tuple[str, ...] = ()
+    required_checks: tuple[str, ...] = ()
+    allow_empty_required_checks: bool = False
+    approval_gated_checks: tuple[str, ...] = ()
+    non_blocking_checks: tuple[str, ...] = ()
+    chatops_deny_patterns: tuple[str, ...] = ()
+    ready_grace_seconds: int = 120
+    waiting_ci_timeout_seconds: int = 3600
+    open_cr_limit: int = 3
+    max_retries: int = 5
+    max_attempts: int = 3
+    max_changed_lines: int = 300
+    max_log_lines: int = 300
+    max_prompt_bytes: int = 32000
+    labels: LabelConfig = field(default_factory=LabelConfig)
+
+    @property
+    def key(self) -> str:
+        parsed = urlparse(self.url)
+        host = (parsed.hostname or "").lower()
+        if parsed.port and parsed.port not in {80, 443}:
+            host = f"{host}:{parsed.port}"
+        path = parsed.path.strip("/")
+        if path.endswith(".git"):
+            path = path[:-4]
+        return f"{self.provider}:{host}/{path}"
+
+
+@dataclass(frozen=True)
+class ServerConfig:
+    name: str = "steward"
+    state_dir: str = "~/.local/state/steward"
+    poll_interval_seconds: int = 60
+    log_level: str = "info"
+
+
+@dataclass(frozen=True)
+class StorageConfig:
+    backend: str = "sqlite"
+    sqlite_path: str = ""
+    postgres_dsn: str | None = field(default=None, repr=False)
+
+
+@dataclass(frozen=True)
+class EgressProxyConfig:
+    socket_path: str
+    model_upstream_url: str
+    model_upstream_token: str = field(repr=False, default="")
+    model_auth_header: str = "Authorization"
+    max_requests_per_task: int = 100
+    max_total_tokens_per_task: int = 500000
+    max_response_bytes_per_task: int = 16777216
+    model_allowed_methods_paths: tuple[tuple[str, str], ...] = (
+        ("POST", "/v1/chat/completions"),
+        ("POST", "/v1/responses"),
+        ("POST", "/v1/messages"),
+    )
+    osv_upstream_url: str = "https://api.osv.dev"
+    osv_proxy_prefix: str = "/osv"
+    osv_allowed_methods_paths: tuple[tuple[str, str], ...] = (
+        ("POST", "/v1/query"),
+        ("POST", "/v1/querybatch"),
+        ("GET", "/v1/vulns/*"),
+    )
+    allowed_routes: tuple[str, ...] = ("model", "osv")
+
+
+@dataclass(frozen=True)
+class AgentConfig:
+    runtime: str = "pi-rpc"
+    sandbox: str = "podman"
+    image: str = ""
+    container_uid: int = 10001
+    container_gid: int = 10001
+    container_socket_path: str = "/run/steward/egress.sock"
+    provider: str = "openai"
+    api_protocol: str = "openai-responses"
+    model: str = "gpt-5.4"
+    model_proxy_url: str = "http://127.0.0.1:18765"
+    proxy_token_ttl_seconds: int = 3600
+    max_patch_bytes: int = 2097152
+    max_worker_output_bytes: int = 8388608
+    timeout_seconds: int = 3600
+
+
+@dataclass(frozen=True)
+class RetroConfig:
+    enabled: bool = False
+    target_repo: str = ""
+    interval_days: int = 7
+
+
+@dataclass(frozen=True)
+class Config:
+    version: int
+    server: ServerConfig
+    storage: StorageConfig
+    providers: tuple[ProviderConfig, ...]
+    agent: AgentConfig
+    egress_proxy: EgressProxyConfig
+    retro: RetroConfig
+    repos: tuple[RepoConfig, ...]
+    warnings: tuple[str, ...] = ()
+
+    def provider_by_name(self, name: str) -> ProviderConfig:
+        for provider in self.providers:
+            if provider.name == name:
+                return provider
+        raise ConfigError(f"unknown provider name: {name}")
+
+    def repo_by_key(self, key: str) -> RepoConfig:
+        for repo in self.repos:
+            if repo.key == key:
+                return repo
+        raise ConfigError(f"unknown repository: {key}")
+
+
+_PROVIDER_FIELDS = {
+    "name",
+    "type",
+    "url",
+    "auth_type",
+    "token",
+    "app_id",
+    "installation_id",
+    "private_key",
+    "wip_prefixes",
+    "min_version",
+    "api_url",
+}
+_SERVER_FIELDS = {"name", "state_dir", "poll_interval_seconds", "log_level"}
+_STORAGE_FIELDS = {"backend", "sqlite_path", "postgres_dsn"}
+_AGENT_FIELDS = {
+    "runtime",
+    "sandbox",
+    "image",
+    "container_uid",
+    "container_gid",
+    "container_socket_path",
+    "provider",
+    "api_protocol",
+    "model",
+    "model_proxy_url",
+    "proxy_token_ttl_seconds",
+    "max_patch_bytes",
+    "max_worker_output_bytes",
+    "timeout_seconds",
+}
+_EGRESS_FIELDS = {
+    "socket_path",
+    "model_upstream_url",
+    "model_upstream_token",
+    "model_auth_header",
+    "max_requests_per_task",
+    "max_total_tokens_per_task",
+    "max_response_bytes_per_task",
+    "model_allowed_methods_paths",
+    "osv_upstream_url",
+    "osv_proxy_prefix",
+    "osv_allowed_methods_paths",
+    "allowed_routes",
+}
+_RETRO_FIELDS = {"enabled", "target_repo", "interval_days"}
+_REPO_FIELDS = {
+    "url",
+    "provider",
+    "language",
+    "mode",
+    "review",
+    "review_draft",
+    "allowed_authors",
+    "slop_gate",
+    "security",
+    "janitor",
+    "janitor_interval_hours",
+    "janitor_unavailable_backoff_hours",
+    "protected_paths",
+    "required_checks",
+    "allow_empty_required_checks",
+    "approval_gated_checks",
+    "non_blocking_checks",
+    "chatops_deny_patterns",
+    "ready_grace_seconds",
+    "waiting_ci_timeout_seconds",
+    "open_cr_limit",
+    "max_retries",
+    "max_attempts",
+    "max_changed_lines",
+    "max_log_lines",
+    "max_prompt_bytes",
+    "labels",
+}
+_SECURITY_FIELDS = {
+    "ecosystem",
+    "feeds",
+    "interval_hours",
+    "unavailable_backoff_hours",
+    "allow_lockfile_changes",
+}
+_LABEL_FIELDS = {"ready", "reply", "replied", "in_progress", "needs_human", "skip"}
+_ROOT_FIELDS = {"version", "server", "storage", "providers", "agent", "egress_proxy", "retro", "repos"}
+
+
+def _tuple_of_str(value: Any, *, label: str, non_empty: bool = False) -> tuple[str, ...]:
+    if value is None:
+        value = []
+    if not isinstance(value, (list, tuple)) or not all(isinstance(item, str) for item in value):
+        raise ConfigError(f"{label} must be a list of strings")
+    result = tuple(value)
+    if non_empty and not result:
+        raise ConfigError(f"{label} must not be empty")
+    return result
+
+
+def _methods_paths(value: Any, *, label: str) -> tuple[tuple[str, str], ...]:
+    if not isinstance(value, (list, tuple)):
+        raise ConfigError(f"{label} must be a list of [METHOD, /path] pairs")
+    result: list[tuple[str, str]] = []
+    for item in value:
+        if (
+            not isinstance(item, (list, tuple))
+            or len(item) != 2
+            or not all(isinstance(part, str) for part in item)
+        ):
+            raise ConfigError(f"{label} entries must be [METHOD, /path] pairs")
+        method, path = item
+        if not path.startswith("/"):
+            raise ConfigError(f"{label} paths must start with /")
+        result.append((method.upper(), path))
+    return tuple(result)
+
+
+def _positive_int(value: Any, *, label: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ConfigError(f"{label} must be a positive integer")
+    return value
+
+
+def _parse_provider(
+    raw: Mapping[str, Any],
+    *,
+    env: Mapping[str, str],
+    known_types: Sequence[str],
+    warnings: list[str],
+) -> ProviderConfig:
+    _reject_unknown(raw, _PROVIDER_FIELDS, "provider")
+    name = raw.get("name")
+    ptype = raw.get("type")
+    url = raw.get("url")
+    if not name or not isinstance(name, str):
+        raise ConfigError("provider requires a non-empty name")
+    if not ptype or not isinstance(ptype, str):
+        raise ConfigError(f"provider {name} requires a type")
+    if ptype not in known_types:
+        available = ", ".join(sorted(known_types))
+        raise ConfigError(f"unknown provider type {ptype!r}; available types: {available}")
+    if not url or not isinstance(url, str):
+        raise ConfigError(f"provider {name} requires a url")
+    _validate_url(url, label=f"provider {name} url")
+
+    auth_type = raw.get("auth_type", "token")
+    if ptype == "github":
+        if auth_type not in {"token", "github_app"}:
+            raise ConfigError(f"provider {name} auth_type must be token or github_app")
+    else:
+        if auth_type != "token":
+            raise ConfigError(f"provider {name} only supports auth_type token")
+        if raw.get("app_id") is not None or raw.get("installation_id") is not None or raw.get("private_key"):
+            raise ConfigError(f"provider {name} does not support github_app fields")
+
+    token = None
+    app_id = raw.get("app_id")
+    installation_id = raw.get("installation_id")
+    private_key = None
+    if auth_type == "token":
+        if raw.get("token") is None:
+            raise ConfigError(f"provider {name} requires a token")
+        token = _resolve_secret(raw["token"], env, label=f"provider {name} token", warnings=warnings)
+    else:
+        if app_id is None or isinstance(app_id, bool) or not isinstance(app_id, int):
+            raise ConfigError(f"provider {name} auth_type github_app requires integer app_id")
+        if installation_id is None or isinstance(installation_id, bool) or not isinstance(installation_id, int):
+            raise ConfigError(f"provider {name} auth_type github_app requires integer installation_id")
+        if raw.get("private_key") is None:
+            raise ConfigError(f"provider {name} auth_type github_app requires private_key")
+        private_key = _resolve_secret(
+            raw["private_key"], env, label=f"provider {name} private_key", warnings=warnings
+        )
+
+    wip_prefixes = _tuple_of_str(
+        raw.get("wip_prefixes", ["WIP: ", "[WIP] "]),
+        label=f"provider {name} wip_prefixes",
+        non_empty=True,
+    )
+    min_version = raw.get("min_version")
+    if min_version is not None and not isinstance(min_version, str):
+        raise ConfigError(f"provider {name} min_version must be a string")
+    api_url = raw.get("api_url")
+    if api_url is not None:
+        if not isinstance(api_url, str):
+            raise ConfigError(f"provider {name} api_url must be a string")
+        _validate_url(api_url, label=f"provider {name} api_url")
+
+    return ProviderConfig(
+        name=name,
+        type=ptype,
+        url=url,
+        auth_type=auth_type,
+        token=token,
+        app_id=app_id,
+        installation_id=installation_id,
+        private_key=private_key,
+        wip_prefixes=wip_prefixes,
+        min_version=min_version,
+        api_url=api_url,
+    )
+
+
+def _parse_agent(raw: Mapping[str, Any], *, warnings: list[str]) -> AgentConfig:
+    _reject_unknown(raw, _AGENT_FIELDS, "agent")
+    runtime = raw.get("runtime", "pi-rpc")
+    if runtime != "pi-rpc":
+        raise ConfigError("agent.runtime must be pi-rpc")
+    sandbox = raw.get("sandbox", "podman")
+    if sandbox not in SANDBOX_PROFILES:
+        raise ConfigError(f"agent.sandbox must be one of: {', '.join(SANDBOX_PROFILES)}")
+    image = raw.get("image", "")
+    if not isinstance(image, str):
+        raise ConfigError("agent.image must be a string")
+    api_protocol = raw.get("api_protocol", "openai-responses")
+    if api_protocol not in API_PROTOCOLS:
+        raise ConfigError(f"agent.api_protocol must be one of: {', '.join(API_PROTOCOLS)}")
+    model_proxy_url = raw.get("model_proxy_url", "http://127.0.0.1:18765")
+    if not isinstance(model_proxy_url, str):
+        raise ConfigError("agent.model_proxy_url must be a string")
+    _validate_url(model_proxy_url, label="agent.model_proxy_url")
+    parsed = urlparse(model_proxy_url)
+    if parsed.path not in {"", "/"}:
+        raise ConfigError("agent.model_proxy_url must be origin/root-only (no /v1 suffix)")
+    if image and "@sha256:" not in image:
+        warnings.append("agent.image is not digest-pinned")
+    container_uid = raw.get("container_uid", 10001)
+    container_gid = raw.get("container_gid", 10001)
+    if not isinstance(container_uid, int) or isinstance(container_uid, bool) or container_uid <= 0:
+        raise ConfigError("agent.container_uid must be a positive integer")
+    if not isinstance(container_gid, int) or isinstance(container_gid, bool) or container_gid <= 0:
+        raise ConfigError("agent.container_gid must be a positive integer")
+    socket_path = raw.get("container_socket_path", "/run/steward/egress.sock")
+    if not isinstance(socket_path, str) or not socket_path.startswith("/"):
+        raise ConfigError("agent.container_socket_path must be an absolute path")
+    provider = raw.get("provider", "openai")
+    model = raw.get("model", "gpt-5.4")
+    if not isinstance(provider, str) or not provider:
+        raise ConfigError("agent.provider must be a non-empty string")
+    if not isinstance(model, str) or not model:
+        raise ConfigError("agent.model must be a non-empty string")
+    return AgentConfig(
+        runtime=runtime,
+        sandbox=sandbox,
+        image=image,
+        container_uid=container_uid,
+        container_gid=container_gid,
+        container_socket_path=socket_path,
+        provider=provider,
+        api_protocol=api_protocol,
+        model=model,
+        model_proxy_url=model_proxy_url,
+        proxy_token_ttl_seconds=_positive_int(
+            raw.get("proxy_token_ttl_seconds", 3600), label="agent.proxy_token_ttl_seconds"
+        ),
+        max_patch_bytes=_positive_int(raw.get("max_patch_bytes", 2097152), label="agent.max_patch_bytes"),
+        max_worker_output_bytes=_positive_int(
+            raw.get("max_worker_output_bytes", 8388608), label="agent.max_worker_output_bytes"
+        ),
+        timeout_seconds=_positive_int(raw.get("timeout_seconds", 3600), label="agent.timeout_seconds"),
+    )
+
+
+def _parse_egress(raw: Mapping[str, Any], *, env: Mapping[str, str], warnings: list[str]) -> EgressProxyConfig:
+    _reject_unknown(raw, _EGRESS_FIELDS, "egress_proxy")
+    if "socket_path" not in raw or not isinstance(raw["socket_path"], str) or not raw["socket_path"]:
+        raise ConfigError("egress_proxy.socket_path is required")
+    model_url = raw.get("model_upstream_url")
+    osv_url = raw.get("osv_upstream_url", "https://api.osv.dev")
+    if not isinstance(model_url, str) or not model_url:
+        raise ConfigError("egress_proxy.model_upstream_url is required")
+    if not isinstance(osv_url, str):
+        raise ConfigError("egress_proxy.osv_upstream_url must be a string")
+    _validate_url(model_url, label="egress_proxy.model_upstream_url", allow_path=False)
+    _validate_url(osv_url, label="egress_proxy.osv_upstream_url", allow_path=False)
+    token_raw = raw.get("model_upstream_token")
+    if token_raw is None:
+        raise ConfigError("egress_proxy.model_upstream_token is required")
+    token = _resolve_secret(
+        token_raw, env, label="egress_proxy.model_upstream_token", warnings=warnings
+    )
+    auth_header = raw.get("model_auth_header", "Authorization")
+    if auth_header not in {"Authorization", "x-api-key"}:
+        raise ConfigError("egress_proxy.model_auth_header must be Authorization or x-api-key")
+    routes = _tuple_of_str(raw.get("allowed_routes", ["model", "osv"]), label="egress_proxy.allowed_routes", non_empty=True)
+    if any(route not in {"model", "osv"} for route in routes) or len(set(routes)) != len(routes):
+        raise ConfigError("egress_proxy.allowed_routes supports only model and osv")
+    prefix = raw.get("osv_proxy_prefix", "/osv")
+    if not isinstance(prefix, str) or not prefix.startswith("/"):
+        raise ConfigError("egress_proxy.osv_proxy_prefix must start with /")
+    return EgressProxyConfig(
+        socket_path=raw["socket_path"],
+        model_upstream_url=model_url,
+        model_upstream_token=token,
+        model_auth_header=auth_header,
+        max_requests_per_task=_positive_int(
+            raw.get("max_requests_per_task", 100), label="egress_proxy.max_requests_per_task"
+        ),
+        max_total_tokens_per_task=_positive_int(
+            raw.get("max_total_tokens_per_task", 500000), label="egress_proxy.max_total_tokens_per_task"
+        ),
+        max_response_bytes_per_task=_positive_int(
+            raw.get("max_response_bytes_per_task", 16777216),
+            label="egress_proxy.max_response_bytes_per_task",
+        ),
+        model_allowed_methods_paths=_methods_paths(
+            raw.get(
+                "model_allowed_methods_paths",
+                [["POST", "/v1/chat/completions"], ["POST", "/v1/responses"], ["POST", "/v1/messages"]],
+            ),
+            label="egress_proxy.model_allowed_methods_paths",
+        ),
+        osv_upstream_url=osv_url,
+        osv_proxy_prefix=prefix,
+        osv_allowed_methods_paths=_methods_paths(
+            raw.get(
+                "osv_allowed_methods_paths",
+                [["POST", "/v1/query"], ["POST", "/v1/querybatch"], ["GET", "/v1/vulns/*"]],
+            ),
+            label="egress_proxy.osv_allowed_methods_paths",
+        ),
+        allowed_routes=routes,
+    )
+
+
+def _parse_security(raw: Mapping[str, Any], *, where: str) -> SecurityConfig:
+    _reject_unknown(raw, _SECURITY_FIELDS, f"{where}.security")
+    ecosystem = raw.get("ecosystem", "")
+    if not isinstance(ecosystem, str):
+        raise ConfigError(f"{where}.security.ecosystem must be a string")
+    return SecurityConfig(
+        ecosystem=ecosystem,
+        feeds=_tuple_of_str(raw.get("feeds", ["osv"]), label=f"{where}.security.feeds", non_empty=True),
+        interval_hours=_positive_int(raw.get("interval_hours", 168), label=f"{where}.security.interval_hours"),
+        unavailable_backoff_hours=_positive_int(
+            raw.get("unavailable_backoff_hours", 6), label=f"{where}.security.unavailable_backoff_hours"
+        ),
+        allow_lockfile_changes=bool(raw.get("allow_lockfile_changes", False)),
+    )
+
+
+def _parse_labels(raw: Mapping[str, Any], *, where: str) -> LabelConfig:
+    _reject_unknown(raw, _LABEL_FIELDS, f"{where}.labels")
+    values = {field: raw.get(field, getattr(LabelConfig, field)) for field in _LABEL_FIELDS}
+    for field_name in _LABEL_FIELDS:
+        if not isinstance(values[field_name], str) or not values[field_name]:
+            raise ConfigError(f"{where}.labels.{field_name} must be a non-empty string")
+    return LabelConfig(**values)
+
+
+def _overlap(patterns: Sequence[str], required: Sequence[str]) -> bool:
+    for pattern in patterns:
+        for req in required:
+            if pattern == req or fnmatch.fnmatchcase(req, pattern) or fnmatch.fnmatchcase(pattern, req):
+                return True
+    return False
+
+
+def _parse_repo(
+    raw: Mapping[str, Any],
+    *,
+    providers_by_name: Mapping[str, ProviderConfig],
+    warnings: list[str],
+    seen_keys: set[str],
+) -> RepoConfig:
+    _reject_unknown(raw, _REPO_FIELDS, "repo")
+    url = raw.get("url")
+    provider_name = raw.get("provider")
+    if not url or not isinstance(url, str):
+        raise ConfigError("repository requires a url")
+    if not provider_name or not isinstance(provider_name, str):
+        raise ConfigError("repository requires a provider name")
+    if provider_name not in providers_by_name:
+        raise ConfigError(f"repository references unknown provider {provider_name!r}")
+    _validate_url(url, label=f"repository {url} url")
+    provider = providers_by_name[provider_name]
+    parsed = urlparse(url)
+    if (parsed.hostname or "").lower() != provider.host:
+        raise ConfigError(
+            f"repository {url} host {parsed.hostname!r} does not match provider {provider_name} host {provider.host!r}"
+        )
+    mode = raw.get("mode", "observe")
+    if mode not in MODES:
+        raise ConfigError(f"repository {url} mode must be one of: {', '.join(MODES)}")
+    language = raw.get("language", "")
+    if not isinstance(language, str):
+        raise ConfigError(f"repository {url} language must be a string")
+    required_checks = _tuple_of_str(raw.get("required_checks", []), label=f"repository {url} required_checks")
+    approval_gated = _tuple_of_str(
+        raw.get("approval_gated_checks", []), label=f"repository {url} approval_gated_checks"
+    )
+    non_blocking = _tuple_of_str(
+        raw.get("non_blocking_checks", []), label=f"repository {url} non_blocking_checks"
+    )
+    if _overlap(approval_gated, required_checks):
+        raise ConfigError(f"repository {url} approval_gated_checks must not overlap required_checks")
+    if _overlap(non_blocking, required_checks):
+        raise ConfigError(f"repository {url} non_blocking_checks must not overlap required_checks")
+    allow_empty = bool(raw.get("allow_empty_required_checks", False))
+    if mode == "draft-pr" and not required_checks:
+        if not allow_empty:
+            raise ConfigError(
+                f"repository {url} mode draft-pr requires non-empty required_checks "
+                "(or explicit allow_empty_required_checks: true)"
+            )
+        warnings.append(
+            f"repository {url} sets allow_empty_required_checks: true; premature ready transitions are possible"
+        )
+    labels = _parse_labels(raw.get("labels", {}), where=f"repository {url}")
+    security = _parse_security(raw.get("security", {}), where=f"repository {url}")
+    repo = RepoConfig(
+        url=url,
+        provider=provider_name,
+        language=language,
+        mode=mode,
+        review=bool(raw.get("review", False)),
+        review_draft=bool(raw.get("review_draft", False)),
+        allowed_authors=_tuple_of_str(raw.get("allowed_authors", []), label=f"repository {url} allowed_authors"),
+        slop_gate=raw.get("slop_gate", "none") if isinstance(raw.get("slop_gate", "none"), str) else "none",
+        security=security,
+        janitor=bool(raw.get("janitor", False)),
+        janitor_interval_hours=_positive_int(
+            raw.get("janitor_interval_hours", 168), label=f"repository {url} janitor_interval_hours"
+        ),
+        janitor_unavailable_backoff_hours=_positive_int(
+            raw.get("janitor_unavailable_backoff_hours", 6),
+            label=f"repository {url} janitor_unavailable_backoff_hours",
+        ),
+        protected_paths=_tuple_of_str(
+            raw.get("protected_paths", []), label=f"repository {url} protected_paths"
+        ),
+        required_checks=required_checks,
+        allow_empty_required_checks=allow_empty,
+        approval_gated_checks=approval_gated,
+        non_blocking_checks=non_blocking,
+        chatops_deny_patterns=_tuple_of_str(
+            raw.get("chatops_deny_patterns", []), label=f"repository {url} chatops_deny_patterns"
+        ),
+        ready_grace_seconds=_positive_int(
+            raw.get("ready_grace_seconds", 120), label=f"repository {url} ready_grace_seconds"
+        ),
+        waiting_ci_timeout_seconds=_positive_int(
+            raw.get("waiting_ci_timeout_seconds", 3600),
+            label=f"repository {url} waiting_ci_timeout_seconds",
+        ),
+        open_cr_limit=_positive_int(raw.get("open_cr_limit", 3), label=f"repository {url} open_cr_limit"),
+        max_retries=_positive_int(raw.get("max_retries", 5), label=f"repository {url} max_retries"),
+        max_attempts=_positive_int(raw.get("max_attempts", 3), label=f"repository {url} max_attempts"),
+        max_changed_lines=_positive_int(
+            raw.get("max_changed_lines", 300), label=f"repository {url} max_changed_lines"
+        ),
+        max_log_lines=_positive_int(raw.get("max_log_lines", 300), label=f"repository {url} max_log_lines"),
+        max_prompt_bytes=_positive_int(
+            raw.get("max_prompt_bytes", 32000), label=f"repository {url} max_prompt_bytes"
+        ),
+        labels=labels,
+    )
+    if repo.key in seen_keys:
+        raise ConfigError(f"duplicate repository allowlist entry: {repo.key}")
+    seen_keys.add(repo.key)
+    return repo
+
+
+def load_config(
+    path: str | os.PathLike[str],
+    env: Mapping[str, str] | None = None,
+    known_types: Sequence[str] = ("github", "gitea", "gitlab"),
+) -> Config:
+    env_map = dict(os.environ if env is None else env)
+    config_path = Path(path).expanduser()
+    try:
+        raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise ConfigError(f"cannot read config {config_path}: {exc}") from exc
+    except yaml.YAMLError as exc:
+        raise ConfigError(f"invalid YAML in {config_path}: {exc}") from exc
+    if not isinstance(raw, Mapping):
+        raise ConfigError("config root must be a mapping")
+    _reject_unknown(raw, _ROOT_FIELDS, "config")
+    if raw.get("version") != 1:
+        raise ConfigError("config version must be 1")
+
+    warnings: list[str] = []
+
+    server_raw = raw.get("server", {})
+    _reject_unknown(server_raw, _SERVER_FIELDS, "server")
+    server = ServerConfig(
+        name=server_raw.get("name", "steward"),
+        state_dir=str(Path(str(server_raw.get("state_dir", "~/.local/state/steward"))).expanduser()),
+        poll_interval_seconds=_positive_int(
+            server_raw.get("poll_interval_seconds", 60), label="server.poll_interval_seconds"
+        ),
+        log_level=server_raw.get("log_level", "info"),
+    )
+
+    storage_raw = raw.get("storage", {"backend": "sqlite"})
+    _reject_unknown(storage_raw, _STORAGE_FIELDS, "storage")
+    backend = storage_raw.get("backend", "sqlite")
+    if backend not in {"sqlite", "postgres"}:
+        raise ConfigError("storage.backend must be sqlite or postgres")
+    sqlite_path = storage_raw.get("sqlite_path")
+    if sqlite_path is None:
+        sqlite_path = str(Path(server.state_dir) / "state.db")
+    postgres_dsn = None
+    if backend == "postgres":
+        if storage_raw.get("postgres_dsn") is None:
+            raise ConfigError("storage.postgres_dsn is required for postgres backend")
+        postgres_dsn = _resolve_secret(
+            storage_raw["postgres_dsn"], env_map, label="storage.postgres_dsn", warnings=warnings
+        )
+    storage = StorageConfig(backend=backend, sqlite_path=str(Path(sqlite_path).expanduser()), postgres_dsn=postgres_dsn)
+
+    provider_raws = raw.get("providers", [])
+    if not isinstance(provider_raws, list):
+        raise ConfigError("providers must be a list")
+    providers: list[ProviderConfig] = []
+    seen_provider_names: set[str] = set()
+    for provider_raw in provider_raws:
+        if not isinstance(provider_raw, Mapping):
+            raise ConfigError("provider entries must be mappings")
+        provider = _parse_provider(
+            provider_raw, env=env_map, known_types=tuple(known_types), warnings=warnings
+        )
+        if provider.name in seen_provider_names:
+            raise ConfigError(f"duplicate provider name: {provider.name}")
+        seen_provider_names.add(provider.name)
+        providers.append(provider)
+    providers_by_name = {provider.name: provider for provider in providers}
+
+    agent_raw = raw.get("agent", {})
+    if not isinstance(agent_raw, Mapping):
+        raise ConfigError("agent must be a mapping")
+    agent = _parse_agent(agent_raw, warnings=warnings)
+
+    egress_raw = raw.get("egress_proxy")
+    if not isinstance(egress_raw, Mapping):
+        raise ConfigError("egress_proxy configuration is required")
+    egress = _parse_egress(egress_raw, env=env_map, warnings=warnings)
+
+    repo_raws = raw.get("repos", [])
+    if not isinstance(repo_raws, list):
+        raise ConfigError("repos must be a list")
+    repos: list[RepoConfig] = []
+    seen_keys: set[str] = set()
+    for repo_raw in repo_raws:
+        if not isinstance(repo_raw, Mapping):
+            raise ConfigError("repo entries must be mappings")
+        repos.append(
+            _parse_repo(
+                repo_raw,
+                providers_by_name=providers_by_name,
+                warnings=warnings,
+                seen_keys=seen_keys,
+            )
+        )
+    repo_by_key = {repo.key: repo for repo in repos}
+
+    retro_raw = raw.get("retro", {})
+    if not isinstance(retro_raw, Mapping):
+        raise ConfigError("retro must be a mapping")
+    _reject_unknown(retro_raw, _RETRO_FIELDS, "retro")
+    retro = RetroConfig(
+        enabled=bool(retro_raw.get("enabled", False)),
+        target_repo=str(retro_raw.get("target_repo", "") or ""),
+        interval_days=_positive_int(retro_raw.get("interval_days", 7), label="retro.interval_days"),
+    )
+    if retro.enabled:
+        if not retro.target_repo or retro.target_repo not in repo_by_key:
+            raise ConfigError("retro.target_repo must reference a configured repository when retro is enabled")
+        target = repo_by_key[retro.target_repo]
+        if not target.required_checks or target.allow_empty_required_checks:
+            raise ConfigError("retro.target_repo requires non-empty required_checks and no empty-checks opt-out")
+        if target.mode == "draft-pr" and agent.sandbox != "podman":
+            raise ConfigError("retro.target_repo in draft-pr mode requires agent.sandbox: podman")
+
+    for repo in repos:
+        if repo.mode == "draft-pr" and agent.sandbox != "podman":
+            raise ConfigError(f"repository {repo.url} in draft-pr mode requires agent.sandbox: podman")
+    if agent.sandbox == "podman" and not agent.image:
+        raise ConfigError("agent.image is required when agent.sandbox is podman")
+
+    return Config(
+        version=1,
+        server=server,
+        storage=storage,
+        providers=tuple(providers),
+        agent=agent,
+        egress_proxy=egress,
+        retro=retro,
+        repos=tuple(repos),
+        warnings=tuple(warnings),
+    )

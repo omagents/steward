@@ -1,0 +1,105 @@
+version: 1
+
+server:
+  name: steward
+  state_dir: ~/.local/state/steward
+  poll_interval_seconds: 60
+  log_level: info
+
+storage:
+  backend: sqlite
+  sqlite_path: ~/.local/state/steward/state.db
+  # postgres_dsn: env:STEWARD_DATABASE_URL  # required only for postgres
+
+providers:
+  - name: github
+    type: github
+    url: https://github.com
+    auth_type: token
+    token: env:STEWARD_GITHUB_TOKEN
+    # auth_type: github_app
+    # app_id: 123456
+    # installation_id: 789012
+    # private_key: file:/etc/steward/github-app.pem
+  - name: gitea
+    type: gitea
+    url: https://gitea.example.com
+    token: env:STEWARD_GITEA_TOKEN
+    wip_prefixes: ["WIP: ", "[WIP] "]
+  - name: gitlab
+    type: gitlab
+    url: https://gitlab.example.com
+    token: env:STEWARD_GITLAB_TOKEN
+
+agent:
+  runtime: pi-rpc
+  sandbox: podman
+  image: registry.example.com/steward/worker@sha256:0000000000000000000000000000000000000000000000000000000000000000
+  container_uid: 10001
+  container_gid: 10001
+  container_socket_path: /run/steward/egress.sock
+  provider: openai
+  api_protocol: openai-responses
+  model: gpt-5.4
+  model_proxy_url: http://127.0.0.1:18765
+  proxy_token_ttl_seconds: 3600
+  max_patch_bytes: 2097152
+  max_worker_output_bytes: 8388608
+  timeout_seconds: 3600
+
+egress_proxy:
+  socket_path: ~/.local/state/steward/run/egress.sock
+  model_upstream_url: https://api.openai.com
+  model_upstream_token: env:STEWARD_MODEL_API_KEY
+  model_auth_header: Authorization
+  max_requests_per_task: 100
+  max_total_tokens_per_task: 500000
+  max_response_bytes_per_task: 16777216
+  model_allowed_methods_paths:
+    - [POST, /v1/chat/completions]
+    - [POST, /v1/responses]
+    - [POST, /v1/messages]
+  osv_upstream_url: https://api.osv.dev
+  osv_proxy_prefix: /osv
+  osv_allowed_methods_paths:
+    - [POST, /v1/query]
+    - [POST, /v1/querybatch]
+    - [GET, /v1/vulns/*]
+  allowed_routes: [model, osv]
+
+retro:
+  enabled: false
+  target_repo: ""
+  interval_days: 7
+
+repos:
+  - url: https://github.com/openstor/openstor
+    provider: github
+    language: go
+    mode: draft-pr
+    review: true
+    review_draft: false
+    allowed_authors: [duanhongyi]
+    required_checks: [test]
+    approval_gated_checks: []
+    non_blocking_checks: []
+    chatops_deny_patterns: []
+    slop_gate: ddslop
+    security:
+      ecosystem: go
+      feeds: [osv]
+      interval_hours: 168
+      unavailable_backoff_hours: 6
+      allow_lockfile_changes: false
+    janitor: false
+    janitor_interval_hours: 168
+    janitor_unavailable_backoff_hours: 6
+    protected_paths: []
+    ready_grace_seconds: 120
+    waiting_ci_timeout_seconds: 3600
+    open_cr_limit: 3
+    max_retries: 5
+    max_attempts: 3
+    max_changed_lines: 300
+    max_log_lines: 300
+    max_prompt_bytes: 32000
