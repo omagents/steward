@@ -133,6 +133,9 @@ def neutralize_outbound_commands(
 ) -> str:
     normalized = (text or "").replace("\r\n", "\n").replace("\r", "\n")
     if is_title:
+        if provider_type == "gitlab":
+            normalized = _neutralize_gitlab_lines(normalized)
+        normalized = _neutralize_builtin_slash_commands(normalized)
         normalized = re.sub(r"\s*\n+\s*", " ", normalized).strip()
     if provider_type == "gitlab":
         normalized = _neutralize_gitlab_lines(normalized)

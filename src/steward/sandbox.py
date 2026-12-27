@@ -400,6 +400,7 @@ class WorkspaceManager:
         self.runner = runner if runner is not None else ProcessRunner()
         self.podman_bin = podman_bin
         self.askpass_dir = Path(askpass_dir) if askpass_dir is not None else profile.state_dir / "askpass"
+        self.last_base_sha = "HEAD"
 
     def _workspace_path(self, work_key: str) -> Path:
         safe = re.sub(r"[^A-Za-z0-9._-]", "_", work_key)[:80]
@@ -479,6 +480,17 @@ class WorkspaceManager:
                 provider=self.provider,
                 timeout=60,
             )
+        try:
+            head_result = self.runner.run(
+                ["git", "-C", str(repo_dir), "rev-parse", "HEAD"],
+                env=daemon_git_env(dict(os.environ)),
+                timeout=30,
+            )
+            head = head_result.stdout.decode("utf-8", errors="replace").strip()
+            if head:
+                self.last_base_sha = head
+        except Exception:
+            self.last_base_sha = "HEAD"
         return workspace
 
     def remove_container(self, container_name: str) -> None:

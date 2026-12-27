@@ -704,6 +704,38 @@ class Store:
             conn.execute(text(f"UPDATE tickets SET {assignments} WHERE work_key = :work_key"), params)
             return self._fetch_ticket(conn, ticket.work_key)
 
+    def update_cas(self, ticket: Ticket, expected_status: str) -> Ticket | None:
+        """Compare-and-set update conditional on the current status."""
+        self._require_ready()
+        now = utcnow()
+        with self.write_tx() as conn:
+            existing = self._fetch_ticket(conn, ticket.work_key)
+            if existing is None:
+                return None
+            if existing.status != expected_status:
+                return None
+            updated = replace(
+                ticket,
+                created_at=ticket.created_at or existing.created_at,
+                updated_at=now,
+            )
+            values = self._ticket_values(updated)
+            assignments = ", ".join(
+                f"{column} = :{column}" for column in _TICKET_COLUMNS if column != "work_key"
+            )
+            params = {column: values[column] for column in _TICKET_COLUMNS}
+            params["expected_status"] = expected_status
+            result = conn.execute(
+                text(
+                    f"UPDATE tickets SET {assignments} WHERE work_key = :work_key "
+                    "AND status = :expected_status"
+                ),
+                params,
+            )
+            if result.rowcount != 1:
+                return None
+            return self._fetch_ticket(conn, ticket.work_key)
+
     def list_tickets(
         self,
         *,

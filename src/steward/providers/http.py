@@ -137,10 +137,10 @@ class HttpxClient:
     def _merged_headers(self, request_headers: Mapping[str, str] | None) -> dict[str, str]:
         merged = dict(self.headers)
         for key, value in (request_headers or {}).items():
+            for existing in list(merged):
+                if existing.lower() == key.lower():
+                    del merged[existing]
             if value is None:
-                for existing in list(merged):
-                    if existing.lower() == key.lower():
-                        del merged[existing]
                 continue
             merged[key] = value
         return merged
