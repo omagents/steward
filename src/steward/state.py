@@ -103,10 +103,10 @@ def make_work_key(
         if number is None or not head_sha or not check_fingerprint:
             raise ValueError("ready work key requires number, head_sha and check_fingerprint")
         key = f"ready:{repo_key}:{number}:{head_sha}:{check_fingerprint}"
-    elif kind == "review":
+    elif kind in {"review", "dep-review"}:
         if number is None or not head_sha:
-            raise ValueError("review work key requires number and head_sha")
-        key = f"review:{repo_key}:{number}:{head_sha}"
+            raise ValueError(f"{kind} work key requires number and head_sha")
+        key = f"{kind}:{repo_key}:{number}:{head_sha}"
     elif kind == "retro":
         if not period:
             raise ValueError("retro work key requires period")

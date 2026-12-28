@@ -405,3 +405,164 @@ def test_duplicate_provider_names_and_repo_provider_reference(tmp_path):
     data["repos"][0]["provider"] = "missing"
     with pytest.raises(ConfigError):
         load_raw(tmp_path, data)
+
+
+# --- dependency review (docs/specs/2026-12-28-dependency-review-design.md §3) ---
+
+
+def _dep_repo(**dependency_review) -> dict:
+    repo = raw_config()["repos"][0]
+    repo["dependency_review"] = {"enabled": True, "authors": "upgrade-bots", "groups": [], **dependency_review}
+    return repo
+
+
+def _dep_config(tmp_path: Path, *, bots: dict | None = None, repo: dict | None = None, env: dict | None = None):
+    data = raw_config()
+    data["dependency_bots"] = _UPGRADE_BOTS if bots is None else bots
+    data["repos"] = [repo or _dep_repo()]
+    return load_raw(tmp_path, data, env=env)
+
+
+_UPGRADE_BOTS = {
+    "upgrade-bots": {
+        "github": ["dependabot[bot]", "renovate[bot]"],
+        "gitea": ["renovate"],
+        "gitlab": ["renovate-bot"],
+    }
+}
+
+
+def test_dependency_bots_alias_resolves_per_provider_type(tmp_path):
+    config = _dep_config(tmp_path, bots=_UPGRADE_BOTS)
+    assert config.dependency_bots is not None
+    assert config.dependency_bots.resolve("upgrade-bots", "github") == ("dependabot[bot]", "renovate[bot]")
+    assert config.dependency_bots.resolve("upgrade-bots", "gitea") == ("renovate",)
+    repo = config.repos[0]
+    assert repo.dependency_review is not None
+    assert repo.dependency_review.authors == "upgrade-bots"
+    assert repo.dependency_review.bot_logins == ("dependabot[bot]", "renovate[bot]")
+
+
+def test_dependency_bots_unreferenced_alias_rejected(tmp_path):
+    with pytest.raises(ConfigError, match="unreferenced"):
+        _dep_config(tmp_path, bots={**_UPGRADE_BOTS, "unused-bots": {"github": ["x[bot]"]}})
+
+
+def test_dependency_bots_alias_missing_provider_type_rejected(tmp_path):
+    bots = {"upgrade-bots": {"github": ["dependabot[bot]"]}}
+    gitea_repo = _dep_repo()
+    gitea_repo["url"] = "https://gitea.example.com/o/r"
+    gitea_repo["provider"] = "gitea"
+    with pytest.raises(ConfigError, match="gitea"):
+        _dep_config(tmp_path, bots=bots, repo=gitea_repo)
+
+
+def test_dependency_bots_alias_name_format_rejected(tmp_path):
+    for bad in ("Upgrade-Bots", "1bots", "upgrade bots", ""):
+        with pytest.raises(ConfigError, match="alias"):
+            _dep_config(tmp_path, bots={bad: {"github": ["x[bot]"]}, **_UPGRADE_BOTS})
+
+
+def test_dependency_review_inline_authors_list(tmp_path):
+    repo = _dep_repo()
+    repo["dependency_review"]["authors"] = ["dependabot[bot]"]
+    config = _dep_config(tmp_path, bots={}, repo=repo)
+    dep = config.repos[0].dependency_review
+    assert dep is not None
+    assert dep.authors == ("dependabot[bot]",)
+    assert dep.bot_logins == ("dependabot[bot]",)
+
+
+def test_dependency_review_requires_review_enabled(tmp_path):
+    repo = _dep_repo()
+    repo["review"] = False
+    with pytest.raises(ConfigError, match="dependency_review requires review: true"):
+        _dep_config(tmp_path, repo=repo)
+
+
+def test_dependency_review_unknown_fields_rejected(tmp_path):
+    with pytest.raises(ConfigError, match="dependency_review"):
+        _dep_config(tmp_path, repo=_dep_repo(post_verdict=True))
+    with pytest.raises(ConfigError, match="groups"):
+        _dep_config(
+            tmp_path,
+            repo=_dep_repo(groups=[{"name": "g", "packages": ["a"], "paths": ["go.mod"]}]),
+        )
+
+
+def test_dependency_review_group_rules(tmp_path):
+    with pytest.raises(ConfigError, match="require_aligned"):
+        _dep_config(
+            tmp_path,
+            repo=_dep_repo(groups=[{"name": "g", "packages": ["a"], "require_aligned": False}]),
+        )
+    with pytest.raises(ConfigError, match="appears in dependency_review groups"):
+        _dep_config(
+            tmp_path,
+            repo=_dep_repo(
+                groups=[
+                    {"name": "g1", "packages": ["a", "b"]},
+                    {"name": "g2", "packages": ["b"]},
+                ]
+            ),
+        )
+    with pytest.raises(ConfigError, match="duplicate"):
+        _dep_config(
+            tmp_path,
+            repo=_dep_repo(groups=[{"name": "g", "packages": ["a"]}, {"name": "g", "packages": ["b"]}]),
+        )
+    with pytest.raises(ConfigError, match="engines"):
+        _dep_config(
+            tmp_path,
+            repo=_dep_repo(
+                groups=[{"name": "g", "packages": ["a"], "engines": {"dsh": "@deepseek-ai/dsh"}}]
+            ),
+        )
+    with pytest.raises(ConfigError, match="packages"):
+        _dep_config(tmp_path, repo=_dep_repo(groups=[{"name": "g", "packages": []}]))
+
+
+def test_dependency_review_valid_groups_parse(tmp_path):
+    repo = _dep_repo(
+        groups=[
+            {
+                "name": "dsh-host",
+                "packages": ["@deepseek-ai/dsh", "@deepseek-ai/dsh-agent"],
+                "require_aligned": True,
+                "engines": {"dsh": "@deepseek-ai/dsh"},
+            }
+        ],
+        max_manifest_paths=60,
+        max_manifest_bytes=65536,
+    )
+    config = _dep_config(tmp_path, repo=repo)
+    dep = config.repos[0].dependency_review
+    assert dep is not None
+    assert dep.post_comment is False
+    assert dep.max_manifest_paths == 60
+    assert dep.max_manifest_bytes == 65536
+    group = dep.groups[0]
+    assert group.name == "dsh-host"
+    assert group.engines == (("dsh", "@deepseek-ai/dsh"),)
+
+
+def test_dependency_review_disabled_or_absent_yields_none(tmp_path):
+    config = _dep_config(tmp_path, bots={}, repo=raw_config()["repos"][0])
+    assert config.repos[0].dependency_review is None
+    repo = _dep_repo(enabled=False)
+    config = _dep_config(tmp_path, bots=_UPGRADE_BOTS, repo=repo)
+    assert config.repos[0].dependency_review is None
+
+
+def test_dependency_review_non_positive_limits_rejected(tmp_path):
+    for field in ("max_manifest_paths", "max_manifest_bytes"):
+        with pytest.raises(ConfigError, match=field):
+            _dep_config(tmp_path, repo=_dep_repo(**{field: 0}))
+
+
+def test_dependency_bots_unknown_provider_key_rejected(tmp_path):
+    with pytest.raises(ConfigError, match="bitbucket"):
+        _dep_config(
+            tmp_path,
+            bots={"upgrade-bots": {"github": ["dependabot[bot]"], "bitbucket": ["x"]}},
+        )

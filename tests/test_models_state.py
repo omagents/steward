@@ -188,3 +188,19 @@ def test_default_protected_paths(path):
 
 def test_normal_tests_not_globally_protected():
     assert protected_paths_touched(["tests/test_app.py", "src/app.py"]) == []
+
+
+def test_dep_review_work_key_matches_review_shape():
+    assert make_work_key("dep-review", "github:github.com/o/r", 7, head_sha="abc") == "dep-review:github:github.com/o/r:7:abc"
+    assert make_work_key("dep-review", "github:github.com/o/r", 7, head_sha="abc", reset_generation=2) == (
+        "dep-review:github:github.com/o/r:7:abc:r2"
+    )
+    with pytest.raises(ValueError):
+        make_work_key("dep-review", "github:github.com/o/r", 7)
+
+
+def test_dep_review_transitions_are_terminal_not_waiting():
+    assert transition("dep-review", PublishOutcome.done) is TicketStatus.done
+    assert transition("dep-review", PublishOutcome.needs_human) is TicketStatus.needs_human
+    assert transition("dep-review", PublishOutcome.superseded) is TicketStatus.superseded
+    assert transition("dep-review", PublishOutcome.published) is None

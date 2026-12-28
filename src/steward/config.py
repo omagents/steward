@@ -3,6 +3,7 @@ from __future__ import annotations
 import fnmatch
 import ipaddress
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -120,6 +121,60 @@ class SecurityConfig:
     allow_lockfile_changes: bool = False
 
 
+_DEPENDENCY_BOT_PROVIDER_KEYS = ("github", "gitea", "gitlab")
+_DEPENDENCY_BOT_ALIAS_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+
+
+@dataclass(frozen=True)
+class DependencyBotAlias:
+    """One named bot directory entry, keyed by provider type (spec §3.0)."""
+
+    name: str
+    github: tuple[str, ...] = ()
+    gitea: tuple[str, ...] = ()
+    gitlab: tuple[str, ...] = ()
+
+
+def _dependency_bot_logins(alias: DependencyBotAlias, provider_type: str) -> tuple[str, ...]:
+    if provider_type not in _DEPENDENCY_BOT_PROVIDER_KEYS:
+        return ()
+    return getattr(alias, provider_type)
+
+
+@dataclass(frozen=True)
+class DependencyBotsConfig:
+    aliases: tuple[DependencyBotAlias, ...] = ()
+
+    def resolve(self, alias: str, provider_type: str) -> tuple[str, ...]:
+        for entry in self.aliases:
+            if entry.name == alias:
+                return _dependency_bot_logins(entry, provider_type)
+        return ()
+
+    def alias_names(self) -> frozenset[str]:
+        return frozenset(entry.name for entry in self.aliases)
+
+
+@dataclass(frozen=True)
+class DependencyGroupConfig:
+    name: str
+    packages: tuple[str, ...]
+    require_aligned: bool = True
+    engines: tuple[tuple[str, str], ...] = ()
+
+
+@dataclass(frozen=True)
+class DependencyReviewConfig:
+    """Per-repository dependency-update compatibility review settings (spec §3.1)."""
+
+    authors: str | tuple[str, ...]
+    bot_logins: tuple[str, ...]
+    post_comment: bool = False
+    groups: tuple[DependencyGroupConfig, ...] = ()
+    max_manifest_paths: int = 20
+    max_manifest_bytes: int = 1048576
+
+
 @dataclass(frozen=True)
 class RepoConfig:
     url: str
@@ -149,6 +204,7 @@ class RepoConfig:
     max_log_lines: int = 300
     max_prompt_bytes: int = 32000
     labels: LabelConfig = field(default_factory=LabelConfig)
+    dependency_review: DependencyReviewConfig | None = None
 
     @property
     def key(self) -> str:
@@ -236,6 +292,7 @@ class Config:
     egress_proxy: EgressProxyConfig
     retro: RetroConfig
     repos: tuple[RepoConfig, ...]
+    dependency_bots: DependencyBotsConfig | None = None
     warnings: tuple[str, ...] = ()
 
     def provider_by_name(self, name: str) -> ProviderConfig:
@@ -325,6 +382,7 @@ _REPO_FIELDS = {
     "max_log_lines",
     "max_prompt_bytes",
     "labels",
+    "dependency_review",
 }
 _SECURITY_FIELDS = {
     "ecosystem",
@@ -334,7 +392,26 @@ _SECURITY_FIELDS = {
     "allow_lockfile_changes",
 }
 _LABEL_FIELDS = {"ready", "reply", "replied", "in_progress", "needs_human", "skip"}
-_ROOT_FIELDS = {"version", "server", "storage", "providers", "agent", "egress_proxy", "retro", "repos"}
+_DEPENDENCY_REVIEW_FIELDS = {
+    "enabled",
+    "authors",
+    "post_comment",
+    "groups",
+    "max_manifest_paths",
+    "max_manifest_bytes",
+}
+_DEPENDENCY_GROUP_FIELDS = {"name", "packages", "require_aligned", "engines"}
+_ROOT_FIELDS = {
+    "version",
+    "server",
+    "storage",
+    "providers",
+    "agent",
+    "egress_proxy",
+    "retro",
+    "repos",
+    "dependency_bots",
+}
 
 
 def _tuple_of_str(value: Any, *, label: str, non_empty: bool = False) -> tuple[str, ...]:
@@ -599,6 +676,126 @@ def _parse_labels(raw: Mapping[str, Any], *, where: str) -> LabelConfig:
     return LabelConfig(**values)
 
 
+def _parse_dependency_bots(raw: Any) -> DependencyBotsConfig:
+    if not isinstance(raw, Mapping):
+        raise ConfigError("dependency_bots must be a mapping")
+    aliases: list[DependencyBotAlias] = []
+    seen: set[str] = set()
+    for name, entry in raw.items():
+        if not isinstance(name, str) or not _DEPENDENCY_BOT_ALIAS_RE.match(name):
+            raise ConfigError(f"dependency_bots alias {name!r} must match [a-z0-9][a-z0-9-]*")
+        if name in seen:
+            raise ConfigError(f"duplicate dependency_bots alias {name!r}")
+        seen.add(name)
+        if not isinstance(entry, Mapping):
+            raise ConfigError(f"dependency_bots.{name} must be a mapping")
+        _reject_unknown(entry, set(_DEPENDENCY_BOT_PROVIDER_KEYS), f"dependency_bots.{name}")
+        lists = {
+            key: _tuple_of_str(entry.get(key, []), label=f"dependency_bots.{name}.{key}", non_empty=key in entry)
+            for key in _DEPENDENCY_BOT_PROVIDER_KEYS
+        }
+        if not any(lists.values()):
+            raise ConfigError(f"dependency_bots.{name} must list at least one provider type")
+        aliases.append(DependencyBotAlias(name=name, **lists))
+    return DependencyBotsConfig(aliases=tuple(aliases))
+
+
+def _parse_dependency_review(
+    raw: Any,
+    *,
+    where: str,
+    provider_type: str,
+    bots: DependencyBotsConfig | None,
+    referenced_bot_aliases: set[str] | None = None,
+) -> DependencyReviewConfig | None:
+    _reject_unknown(raw, _DEPENDENCY_REVIEW_FIELDS, f"{where}.dependency_review")
+    authors = raw.get("authors")
+    if isinstance(authors, str):
+        alias = authors
+        if not _DEPENDENCY_BOT_ALIAS_RE.match(alias):
+            raise ConfigError(f"{where}.dependency_review.authors alias {alias!r} must match [a-z0-9][a-z0-9-]*")
+        if bots is None or alias not in bots.alias_names():
+            raise ConfigError(f"{where}.dependency_review.authors references unknown dependency_bots alias {alias!r}")
+        if referenced_bot_aliases is not None:
+            referenced_bot_aliases.add(alias)
+        logins = bots.resolve(alias, provider_type)
+        if not logins:
+            raise ConfigError(
+                f"dependency_bots.{alias} has no list for provider type {provider_type!r} "
+                f"required by {where}"
+            )
+    else:
+        alias = None
+        logins = _tuple_of_str(authors, label=f"{where}.dependency_review.authors", non_empty=True)
+    groups_raw = raw.get("groups", [])
+    if not isinstance(groups_raw, list):
+        raise ConfigError(f"{where}.dependency_review.groups must be a list")
+    groups: list[DependencyGroupConfig] = []
+    seen_groups: set[str] = set()
+    seen_packages: dict[str, str] = {}
+    for group_raw in groups_raw:
+        if not isinstance(group_raw, Mapping):
+            raise ConfigError(f"{where}.dependency_review.groups entries must be mappings")
+        _reject_unknown(group_raw, _DEPENDENCY_GROUP_FIELDS, f"{where}.dependency_review.groups")
+        name = group_raw.get("name")
+        if not isinstance(name, str) or not name:
+            raise ConfigError(f"{where}.dependency_review.groups[].name must be a non-empty string")
+        if name in seen_groups:
+            raise ConfigError(f"duplicate dependency_review group {name!r}")
+        seen_groups.add(name)
+        packages = _tuple_of_str(
+            group_raw.get("packages"), label=f"{where}.dependency_review.groups[{name}].packages", non_empty=True
+        )
+        for package in packages:
+            if package in seen_packages:
+                raise ConfigError(
+                    f"package {package!r} appears in dependency_review groups {seen_packages[package]!r} and {name!r}"
+                )
+            seen_packages[package] = name
+        require_aligned = group_raw.get("require_aligned", True)
+        if require_aligned is not True:
+            raise ConfigError(
+                f"{where}.dependency_review.groups[{name}].require_aligned must be true "
+                "(a group with no alignment rule has no meaning)"
+            )
+        engines_raw = group_raw.get("engines", {})
+        if not isinstance(engines_raw, Mapping):
+            raise ConfigError(f"{where}.dependency_review.groups[{name}].engines must be a mapping")
+        engines: list[tuple[str, str]] = []
+        package_set = set(packages)
+        for key, package in engines_raw.items():
+            if not isinstance(key, str) or not key or not isinstance(package, str):
+                raise ConfigError(f"{where}.dependency_review.groups[{name}].engines must map string keys to package names")
+            if package not in package_set:
+                raise ConfigError(
+                    f"{where}.dependency_review.groups[{name}].engines[{key}] names package {package!r} "
+                    "which is not in the group's packages"
+                )
+            engines.append((key, package))
+        groups.append(
+            DependencyGroupConfig(
+                name=name,
+                packages=packages,
+                require_aligned=True,
+                engines=tuple(sorted(engines)),
+            )
+        )
+    if not raw.get("enabled", False):
+        return None
+    return DependencyReviewConfig(
+        authors=alias if alias is not None else logins,
+        bot_logins=logins,
+        post_comment=bool(raw.get("post_comment", False)),
+        groups=tuple(groups),
+        max_manifest_paths=_positive_int(
+            raw.get("max_manifest_paths", 20), label=f"{where}.dependency_review.max_manifest_paths"
+        ),
+        max_manifest_bytes=_positive_int(
+            raw.get("max_manifest_bytes", 1048576), label=f"{where}.dependency_review.max_manifest_bytes"
+        ),
+    )
+
+
 def _overlap(patterns: Sequence[str], required: Sequence[str]) -> bool:
     for pattern in patterns:
         for req in required:
@@ -613,6 +810,8 @@ def _parse_repo(
     providers_by_name: Mapping[str, ProviderConfig],
     warnings: list[str],
     seen_keys: set[str],
+    dependency_bots: DependencyBotsConfig | None = None,
+    referenced_bot_aliases: set[str] | None = None,
 ) -> RepoConfig:
     _reject_unknown(raw, _REPO_FIELDS, "repo")
     url = raw.get("url")
@@ -659,12 +858,24 @@ def _parse_repo(
         )
     labels = _parse_labels(raw.get("labels", {}), where=f"repository {url}")
     security = _parse_security(raw.get("security", {}), where=f"repository {url}")
+    review = bool(raw.get("review", False))
+    dependency_review = None
+    if "dependency_review" in raw:
+        dependency_review = _parse_dependency_review(
+            raw.get("dependency_review"),
+            where=f"repository {url}",
+            provider_type=provider.type,
+            bots=dependency_bots,
+            referenced_bot_aliases=referenced_bot_aliases,
+        )
+        if dependency_review is not None and not review:
+            raise ConfigError(f"repository {url} dependency_review requires review: true")
     repo = RepoConfig(
         url=url,
         provider=provider_name,
         language=language,
         mode=mode,
-        review=bool(raw.get("review", False)),
+        review=review,
         review_draft=bool(raw.get("review_draft", False)),
         allowed_authors=_tuple_of_str(raw.get("allowed_authors", []), label=f"repository {url} allowed_authors"),
         slop_gate=raw.get("slop_gate", "none") if isinstance(raw.get("slop_gate", "none"), str) else "none",
@@ -705,6 +916,7 @@ def _parse_repo(
             raw.get("max_prompt_bytes", 32000), label=f"repository {url} max_prompt_bytes"
         ),
         labels=labels,
+        dependency_review=dependency_review,
     )
     if repo.key in seen_keys:
         raise ConfigError(f"duplicate repository allowlist entry: {repo.key}")
@@ -788,11 +1000,19 @@ def load_config(
         raise ConfigError("egress_proxy configuration is required")
     egress = _parse_egress(egress_raw, env=env_map, warnings=warnings)
 
+    dependency_bots_raw = raw.get("dependency_bots")
+    dependency_bots = None
+    if dependency_bots_raw is not None:
+        if not isinstance(dependency_bots_raw, Mapping):
+            raise ConfigError("dependency_bots must be a mapping")
+        dependency_bots = _parse_dependency_bots(dependency_bots_raw)
+
     repo_raws = raw.get("repos", [])
     if not isinstance(repo_raws, list):
         raise ConfigError("repos must be a list")
     repos: list[RepoConfig] = []
     seen_keys: set[str] = set()
+    referenced_bot_aliases: set[str] = set()
     for repo_raw in repo_raws:
         if not isinstance(repo_raw, Mapping):
             raise ConfigError("repo entries must be mappings")
@@ -802,9 +1022,15 @@ def load_config(
                 providers_by_name=providers_by_name,
                 warnings=warnings,
                 seen_keys=seen_keys,
+                dependency_bots=dependency_bots,
+                referenced_bot_aliases=referenced_bot_aliases,
             )
         )
     repo_by_key = {repo.key: repo for repo in repos}
+    if dependency_bots is not None:
+        unreferenced = sorted(dependency_bots.alias_names() - referenced_bot_aliases)
+        if unreferenced:
+            raise ConfigError(f"unreferenced dependency_bots alias(es): {', '.join(unreferenced)}")
 
     retro_raw = raw.get("retro", {})
     if not isinstance(retro_raw, Mapping):
@@ -839,5 +1065,6 @@ def load_config(
         egress_proxy=egress,
         retro=retro,
         repos=tuple(repos),
+        dependency_bots=dependency_bots,
         warnings=tuple(warnings),
     )
