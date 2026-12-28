@@ -31,6 +31,17 @@ for _ in $(seq 1 120); do
   sleep 5
 done
 curl -fsS "${URL}/-/readiness" >/dev/null
+# Rails keeps answering 502 for a while after readiness while it warms up. Wait
+# for the API to answer consistently (401 = Rails is serving, just not
+# authenticated) so creation requests are not retried into duplicate conflicts.
+echo "==> waiting for the API to settle" >&2
+settled=0
+for _ in $(seq 1 60); do
+  code=$(curl -sS -o /dev/null -w '%{http_code}' "${URL}/api/v4/version" || true)
+  case "${code}" in 401|200) settled=$((settled + 1)) ;; *) settled=0 ;; esac
+  [ "${settled}" -ge 3 ] && break
+  sleep 5
+done
 
 echo "==> root API token (gitlab-rails runner inside the container)" >&2
 docker exec "${GITLAB_CONTAINER}" gitlab-rails runner \
@@ -59,10 +70,44 @@ api() {
   python3 -c 'import sys, json; print(json.loads(sys.stdin.read())[sys.argv[1]])' "${key}" <<<"${body}"
 }
 
-WRITER_ID=$(api POST /users id -d "name=E2E Writer" -d "username=${WRITER_USER}" -d "email=writer@steward-e2e.invalid" -d "password=${WRITER_PASS}" -d "force_random_password=false" -d "skip_confirmation=true")
-GROUP_ID=$(api POST /groups id -d "name=E2E Group" -d "path=${GROUP_PATH}")
-PROJECT_ID=$(api POST /projects id -d "name=${PROJECT_PATH}" -d "path=${PROJECT_PATH}" -d "namespace_id=${GROUP_ID}" -d "visibility=private" -d "initialize_with_readme=true")
+# create PATH KEY LOOKUP [curl data args...]: POST a resource idempotently. A
+# 502 can hide a successful creation (nginx gave up while Rails was slow), so
+# a retry that answers "already been taken" is resolved by GETting LOOKUP.
+create() {
+  local path="$1" key="$2" lookup="$3"; shift 3
+  local out status body attempt
+  echo "==> POST ${path}" >&2
+  for attempt in 1 2 3 4 5 6; do
+    out=$(curl -sS -w '\n%{http_code}' "${auth[@]}" -X POST "${URL}/api/v4${path}" "$@")
+    status="${out##*$'\n'}"
+    body="${out%$'\n'*}"
+    case "${status}" in
+      2*) break ;;
+      502|503|504) echo "HTTP ${status} for POST ${path} (attempt ${attempt}); retrying" >&2; sleep 5 ;;
+      400) if grep -q 'already been taken' <<<"${body}"; then
+            echo "POST ${path} already applied (created during a 502); fetching ${lookup}" >&2
+            out=$(curl -sS -w '\n%{http_code}' "${auth[@]}" "${URL}/api/v4${lookup}")
+            status="${out##*$'\n'}"
+            body="${out%$'\n'*}"
+            break
+          fi
+          echo "HTTP ${status} for POST ${path}: $(head -c 400 <<<"${body}")" >&2; exit 1 ;;
+      *) echo "HTTP ${status} for POST ${path}: $(head -c 400 <<<"${body}")" >&2; exit 1 ;;
+    esac
+  done
+  case "${status}" in 2*) ;; *) echo "HTTP ${status} for POST ${path} after retries: $(head -c 400 <<<"${body}")" >&2; exit 1 ;; esac
+  python3 -c 'import sys, json; print(json.loads(sys.stdin.read())[sys.argv[1]])' "${key}" <<<"${body}"
+}
+
+WRITER_ID=$(create /users id "/users?username=${WRITER_USER}" -d "name=E2E Writer" -d "username=${WRITER_USER}" -d "email=writer@steward-e2e.invalid" -d "password=${WRITER_PASS}" -d "force_random_password=false" -d "skip_confirmation=true")
+GROUP_ID=$(create /groups id "/groups/${GROUP_PATH}" -d "name=E2E Group" -d "path=${GROUP_PATH}")
+PROJECT_ID=$(create /projects id "/projects/${GROUP_PATH}%2F${PROJECT_PATH}" -d "name=${PROJECT_PATH}" -d "path=${PROJECT_PATH}" -d "namespace_id=${GROUP_ID}" -d "visibility=private" -d "initialize_with_readme=true")
 api POST "/projects/${PROJECT_ID}/members" id -d "user_id=${WRITER_ID}" -d "access_level=30" >/dev/null
+# Tokens have unique names per user; drop a same-named one (a 502 retry may
+# have created it) before issuing the writer's token.
+for id in $(curl -fsS "${auth[@]}" "${URL}/api/v4/users/${WRITER_ID}/personal_access_tokens" | python3 -c 'import sys, json; print(" ".join(str(t["id"]) for t in json.load(sys.stdin) if t.get("name") == "e2e-writer"))'); do
+  curl -fsS "${auth[@]}" -X DELETE "${URL}/api/v4/users/${WRITER_ID}/personal_access_tokens/${id}" >/dev/null
+done
 WRITER_TOKEN=$(api POST "/users/${WRITER_ID}/personal_access_tokens" token -d "name=e2e-writer" -d "scopes[]=api" -d "expires_at=$(date -u -d '+1 day' +%F)")
 
 echo "==> project shell runner (API-created, run_untagged=true)" >&2
