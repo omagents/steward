@@ -50,7 +50,7 @@ services:
       # /builds is the shell executor's default clone directory; the image does
       # not create it writable for the gitlab-runner user, so jobs failed with
       # "mkdir: can't create directory '/builds/': Permission denied".
-      - mkdir -p /builds && chown gitlab-runner:gitlab-runner /builds && apk add --no-cache git >/dev/null && exec gitlab-runner run --user gitlab-runner --config /etc/gitlab-runner/config.toml
+      - mkdir -p /builds && chown gitlab-runner: /builds && apk add --no-cache git >/dev/null && exec gitlab-runner run --user gitlab-runner --config /etc/gitlab-runner/config.toml
     volumes:
       # Written by provision-gitlab.sh before this service starts.
       # Writable: the runner persists its system id next to config.toml.
