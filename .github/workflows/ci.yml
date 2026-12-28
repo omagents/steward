@@ -247,6 +247,12 @@ jobs:
         run: tests/e2e/ci/provision-gitlab.sh >> "$GITHUB_ENV"
       - name: Start the shell runner
         run: docker compose up -d --wait runner || docker compose up -d runner
+      - name: Runner status (GitLab) and runner log tail
+        run: |
+          sleep 20
+          curl -sS -H "PRIVATE-TOKEN: ${STEWARD_E2E_GITLAB_TOKEN}" "http://127.0.0.1:18080/api/v4/projects/e2e-group%2Fsteward-e2e/runners" | head -c 600 || true
+          echo
+          docker compose logs --tail 40 runner || true
       - name: Test
         env:
           STEWARD_RUN_PROVIDER_E2E: "1"

@@ -57,11 +57,17 @@ api POST "/projects/${PROJECT_ID}/members" id -d "user_id=${WRITER_ID}" -d "acce
 WRITER_TOKEN=$(api POST "/users/${WRITER_ID}/personal_access_tokens" token -d "name=e2e-writer" -d "scopes[]=api" -d "expires_at=$(date -u -d '+1 day' +%F)")
 
 echo "==> project shell runner (API-created, run_untagged=true)" >&2
-# Created through the API rather than `gitlab-runner register`: the DB record is
-# created with run_untagged=true from the start, so untagged jobs never hang.
-RUNNER_TOKEN=$(curl -fsS "${auth[@]}" -X POST "${URL}/api/v4/user/runners" \
+# Created through the API rather than `gitlab-runner register`. The pipeline the
+# harness pushes is untagged, so the runner record must accept untagged jobs:
+# a job that stays pending forever is the symptom of run_untagged=false. Set it
+# explicitly after creation and print the final record for the job log.
+runner_json=$(curl -fsS "${auth[@]}" -X POST "${URL}/api/v4/user/runners" \
   -d "runner_type=project_type" -d "project_id=${PROJECT_ID}" -d "run_untagged=true" \
-  -d "description=steward-e2e-shell" -d "tag_list=" | json token)
+  -d "description=steward-e2e-shell" -d "tag_list=")
+RUNNER_ID=$(json id <<<"${runner_json}")
+RUNNER_TOKEN=$(json token <<<"${runner_json}")
+curl -fsS "${auth[@]}" -X PUT "${URL}/api/v4/runners/${RUNNER_ID}" -d "run_untagged=true" -d "active=true" >/dev/null
+echo "==> runner ${RUNNER_ID}: $(curl -fsS "${auth[@]}" "${URL}/api/v4/runners/${RUNNER_ID}" | python3 -c 'import sys,json; r=json.load(sys.stdin); print("status=%s run_untagged=%s active=%s" % (r.get("status"), r.get("run_untagged"), r.get("active")))')" >&2
 mkdir -p "${RUNNER_CONFIG_DIR}"
 cat > "${RUNNER_CONFIG_DIR}/config.toml" <<EOF
 concurrent = 1
