@@ -22,7 +22,7 @@ Steward covers:
 
 ## Project Status
 
-The MVP implementation (Tasks 1–14) now exists in this repository: config/models/state, provider adapters, HTTP/egress proxy, SQLite/PostgreSQL store, prompts/memory, scanner/reconciler, sandbox/Pi RPC workspace, trusted Publisher, maintenance/retro, orchestrator/CLI, systemd template, and test suite (including the adversarial suite and gated real Podman integration test).
+The MVP implementation (Tasks 1–14) now exists in this repository: config/models/state, provider adapters, HTTP/egress proxy, SQLite/PostgreSQL store, prompts/memory, scanner/reconciler, sandbox/Pi RPC workspace, trusted Publisher, maintenance/retro, orchestrator/CLI, and test suite (including the adversarial suite and gated real Podman integration test). Task 20 adds the single delivery image `ghcr.io/omagents/steward` (daemon + worker roles), the Helm chart `charts/steward`, `deploy/compose/docker-compose.yaml`, and the release workflow; the systemd unit is retired. `pip install -e .` is a developer workflow only, never a deployment path, and the chart is built only on release (ordinary pushes to `main` publish only the `:canary` image).
 
 Production `draft-pr` writes still require the adversarial acceptance suite and the pilot go/no-go checklist in `docs/runbooks/pilot-openstor.md`. Keep the website and README status accurate.
 
@@ -54,7 +54,7 @@ During development the OmAgents repositories are checked out side by side:
 ## Architecture
 
 ```
-steward daemon (dedicated OS user)
+steward daemon (delivery image, uid 10001, nested rootless podman)
 ├── Config + secret resolver
 ├── SCMProvider adapters: GitHub | Gitea | GitLab | future
 ├── Scanner + per-repo error isolation
@@ -70,7 +70,7 @@ steward daemon (dedicated OS user)
 └── Maintenance: security, janitor, retro
 ```
 
-Target repositories retain native CI. Steward is a Python 3.12 daemon using `httpx`, `PyYAML`, `SQLAlchemy`, optional `psycopg` for PostgreSQL, optional `PyJWT[crypto]` for GitHub App auth, stdlib `sqlite3`, `git`, Pi JSON-RPC (`pi --mode rpc`), and `podman` for untrusted workers.
+Target repositories retain native CI. Steward is a Python 3.12 daemon using `httpx`, `PyYAML`, `SQLAlchemy`, optional `psycopg` for PostgreSQL, optional `PyJWT[crypto]` for GitHub App auth, stdlib `sqlite3`, `git`, Pi JSON-RPC (`pi --mode rpc`), and `podman` for untrusted workers. It is distributed as the single image `ghcr.io/omagents/steward` (daemon and worker roles in one artifact) and deployed only through the Helm chart `charts/steward` or `deploy/compose/docker-compose.yaml`; the daemon runs as uid 10001 and launches untrusted workers with nested rootless Podman inside its own container (design spec option B), which requires the option-B security context documented in the chart and compose files.
 
 ## Non-Negotiable Safety Invariants
 
@@ -108,7 +108,9 @@ steward/
 │   ├── CODE_OF_CONDUCT.md
 │   ├── ISSUE_TEMPLATE/
 │   ├── PULL_REQUEST_TEMPLATE.md
-│   └── workflows/ci.yml     # Unprivileged dev CI: pytest 3.12/3.13 + PostgreSQL; real-podman sandbox; disposable Gitea/GitLab/GitHub live E2E (tests/e2e/ci/)
+│   └── workflows/
+│       ├── ci.yml             # Unprivileged dev CI: pytest 3.12/3.13 + PostgreSQL; delivery image build (:canary on main only); real-podman sandbox; kind chart E2E (option B); disposable Gitea/GitLab/GitHub live E2E (tests/e2e/ci/)
+│       └── release.yml        # Tag v* or manual dispatch only: image :<version>/:latest + chart OCI artifact ghcr.io/omagents/charts/steward
 ├── docs/
 │   ├── specs/2026-12-27-steward-design.md
 │   ├── plans/2026-12-27-steward-implementation.md
@@ -125,10 +127,13 @@ steward/
 ├── LICENSE
 ├── README.md / README.zh-cn.md / README.ja.md / README.ko.md / README.tr.md
 ├── ROADMAP.md
-└── SECURITY.md
+├── SECURITY.md
+├── charts/steward/            # Helm chart: values, deployment, configmap, secret, pvc, serviceaccount
+├── deploy/compose/docker-compose.yaml  # docker compose delivery (same image)
+└── containers/                # Containerfile (single delivery image, daemon + worker roles) + forwarder.sh
 ```
 
-Planned implementation layout is defined in `docs/plans/2026-12-27-steward-implementation.md` §File Structure: `src/steward/` modules, `providers/` adapters, `containers/` (single delivery image), `prompts/`, `templates/systemd/`, `config/steward.example.yaml`, `pyproject.toml`, and `tests/`. Treat that plan as the source of truth for module names and task boundaries.
+Planned implementation layout is defined in `docs/plans/2026-12-27-steward-implementation.md` §File Structure: `src/steward/` modules, `providers/` adapters, `containers/` (single delivery image + `forwarder.sh`), `charts/steward/`, `deploy/compose/docker-compose.yaml`, `prompts/`, `config/steward.example.yaml`, `pyproject.toml`, and `tests/`. Treat that plan as the source of truth for module names and task boundaries.
 
 ## Development and Verification
 
@@ -173,6 +178,8 @@ Once implementation starts:
 8. **Don't rewrite approved specs/plans casually.** Treat revisions and safety constraints as reviewed decisions.
 9. **Don't leave stale documentation.** If configuration keys, CLI commands, provider limitations, or runbook steps change, update every affected README, runbook, website page, and plan/test reference.
 10. **Don't introduce a second agent loop or let Pi host config leak into workers.** Pi RPC runs with pinned, verified flags and no auto-loaded repository context files.
+11. **Don't deploy Steward with pip or systemd.** `pip install -e .` is a developer workflow only; production deployments are the image `ghcr.io/omagents/steward` via the Helm chart `charts/steward` or `deploy/compose/docker-compose.yaml`. The daemon needs the option-B security context (`allowPrivilegeEscalation: true`, `SYS_ADMIN`, unconfined seccomp) for nested rootless Podman; do not tighten it in values or compose overrides.
+12. **Don't build or publish the chart outside a release.** Charts are built only by `.github/workflows/release.yml` (tag `v*` or manual dispatch), which also pushes the versioned image; ordinary pushes to `main` publish only `ghcr.io/omagents/steward:canary`.
 
 ## Repository Family
 

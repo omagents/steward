@@ -90,4 +90,4 @@ repos:
 
 ## 本地运行提示
 
-使用 `steward validate-config` 校验配置，`steward db migrate` 初始化状态库，`steward scan --once` 做只读发现，`steward run --once` 执行一轮受锁控制的任务。监听运行使用 `templates/systemd/steward.service`，并确保只有单个 writer 实例访问同一状态目录/数据库。
+使用 `steward validate-config` 校验配置，`steward db migrate` 初始化状态库，`steward scan --once` 做只读发现，`steward run --once` 执行一轮受锁控制的任务。监听运行使用 Helm chart 或 docker compose 部署（见 `deployment.md` §5），并确保只有单个 writer 实例访问同一状态目录/数据库。

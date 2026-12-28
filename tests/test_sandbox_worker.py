@@ -523,17 +523,21 @@ def test_pi_rpc_run_artifacts_timeout_and_container_cleanup(tmp_path: Path):
 
 def test_container_files_start_forwarder_only_when_socket_present():
     root = Path(__file__).resolve().parents[1]
-    forwarder = (root / "containers" / "worker" / "forwarder.sh").read_text()
-    containerfile = (root / "containers" / "worker" / "Containerfile").read_text()
+    forwarder = (root / "containers" / "forwarder.sh").read_text()
+    containerfile = (root / "containers" / "Containerfile").read_text()
     assert "127.0.0.1" in forwarder and "18765" in forwarder
     assert "/run/steward/egress.sock" in forwarder
     assert "socat" in forwarder
     assert "trap" in forwarder
     assert "ddslop" in forwarder
     assert "-S" in forwarder  # socket presence check
-    assert "COPY forwarder.sh" in containerfile
-    assert "FROM " in containerfile
-    assert "pi" in containerfile.lower()
+    # One delivery image for both roles: the forwarder is the WORKER entrypoint,
+    # both roles run as uid 10001, and nested rootless podman (option B) is present.
+    assert "COPY containers/forwarder.sh /usr/local/bin/steward-forwarder" in containerfile
+    assert 'ENTRYPOINT ["/usr/local/bin/steward-forwarder"]' in containerfile
+    assert "USER 10001:10001" in containerfile
+    assert "podman fuse-overlayfs uidmap" in containerfile
+    assert "@earendil-works/pi-coding-agent" in containerfile
 
 
 def test_pi_includes_steward_provider_model_and_container_no_new_privileges(tmp_path: Path):

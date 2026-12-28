@@ -1,8 +1,8 @@
 # Steward Design Spec
 
 **Date:** 2026-12-27
-**Revision:** 32
-**Supersedes:** Revision 31
+**Revision:** 33
+**Supersedes:** Revision 32
 
 ## 1. Goal and non-goals
 
@@ -53,15 +53,18 @@ These invariants take precedence over every workflow description:
 
 ## 3. Architecture
 
+**Revision 33 — Packaging and deployment model (option B).** Steward is delivered as **one container image**, `ghcr.io/omagents/steward`, that serves both roles: the trusted daemon (Python 3.12 + steward + rootless Podman + Git, uid 10001) and the untrusted worker (Node + Pi + Git + `socat` + the egress forwarder, which is the image's default entrypoint). The daemon runs inside its own container and launches untrusted workers with **nested rootless Podman inside the daemon container** (option B); worker container storage lives under `/var/lib/steward` (`XDG_DATA_HOME`). Distribution is the Helm chart `charts/steward` (published on release as an OCI artifact, `ghcr.io/omagents/charts/steward:<version>`) and `deploy/compose/docker-compose.yaml` only. The systemd unit and pip-install-as-deployment are retired; pip remains a developer workflow. The twelve safety invariants in §2 are unchanged — see "Invariants under option B" below.
+
 ```
-steward daemon (dedicated OS user)
+steward daemon (delivery image ghcr.io/omagents/steward, uid 10001, nested rootless podman)
 ├── Config + secret resolver
 ├── SCMProvider adapters: GitHub | Gitea | GitLab | future
 ├── Scanner + per-repo error isolation
 ├── Work-keyed ticket store: SQLite (default) | PostgreSQL
 ├── Waiting-CI reconciler + crash recovery
 ├── Untrusted task workspaces
-│   └── Pi RPC workers in sandbox (no SCM token, no daemon state)
+│   └── nested rootless podman ── Pi RPC worker containers (same image,
+│       --network=none, separate user namespace, no SCM token, no daemon state)
 ├── Memory store (approved entries only for prompt injection)
 ├── Publisher (daemon-owned fresh clone)
 │   ├── fresh authorization/head/diff validation
@@ -69,6 +72,10 @@ steward daemon (dedicated OS user)
 │   └── provider write APIs
 └── Maintenance: security, janitor, retro
 ```
+
+The daemon is a single-writer workload (`replicas: 1`, `strategy: Recreate` in the chart; one compose service). The daemon container requests the option-B security context required for nested rootless Podman — `runAsNonRoot` with uid/gid 10001, `allowPrivilegeEscalation: true` (the setuid `newuidmap` must elevate to map the nested user namespace), `seccompProfile: Unconfined`, `capabilities.add: [SYS_ADMIN]`; docker compose additionally mounts `/dev/fuse` for fuse-overlayfs storage — see §8. The worker containers it launches inherit none of that: they run `--network=none`, with no SCM token, no daemon secrets, and a separate user namespace nested inside the daemon's own. The daemon pod needs registry egress to pull the worker image into its nested container storage on first use (or a pre-seeded `/var/lib/steward` volume).
+
+**Invariants under option B.** (1) *Untrusted worker, trusted publisher* — the Publisher, model proxy, and provider write APIs run only in the daemon process. The worker is a nested rootless Podman container started from the same image with an empty environment and only a per-task scoped proxy token, so it still holds no SCM token and no daemon secret. (2) *No host Git in a worker-controlled checkout* — every worker-side Git command runs inside the nested worker container; the daemon applies only re-parsed, validated patch text in a fresh clone inside the daemon container, which is the trusted side of the boundary. (3) *Default-deny execution environment* — the worker's `--network=none`, bind-mounted egress socket, and minimal environment are unchanged; nesting adds a user-namespace boundary between the worker and the daemon rather than removing one.
 
 Target repositories retain native CI (GitHub Actions, GitLab CI/CD, Gitea Actions). Steward reads CI results only. Repositories without branch/PR native CI are not eligible for `draft-pr`.
 
@@ -109,7 +116,7 @@ providers:
 agent:
   runtime: pi-rpc
   sandbox: podman                    # required for every draft-pr write
-  image: <pinned-image-digest>       # image with pinned Pi + tools
+  image: ghcr.io/omagents/steward@sha256:<digest>  # the delivery image itself (daemon + worker); pinned by digest in production
   container_uid: 10001               # fixed worker UID for ACL/subuid mapping
   container_gid: 10001               # fixed worker GID for ACL/subgid mapping
   container_socket_path: /run/steward/egress.sock
@@ -185,6 +192,7 @@ repos:
 - No CI command definitions. No `max_parallel_tasks` setting in MVP.
 - `agent.api_protocol` is required and restricted to `openai-completions`, `openai-responses`, or `anthropic-messages`; it is independent of upstream/auth `agent.provider`.
 - `draft-pr` requires native platform CI that runs on branches/change requests and `sandbox: podman`. `process` is allowed only for API-only `observe` or unit tests and is never a production write profile. Every issue/comment/log/diff/repo file is treated as untrusted regardless of author.
+- `agent.image` is the same delivery image as the daemon (`ghcr.io/omagents/steward`); the delivered chart `config` and compose defaults point it at that image, and production pins it by digest (`ghcr.io/omagents/steward@sha256:...`, validated with a warning when not digest-pinned). It remains a required key whenever `agent.sandbox: podman`. Because the daemon runs nested rootless Podman, it pulls this image into its own container storage under `/var/lib/steward` on first use, so the daemon needs registry egress (or a pre-seeded volume). `agent.sandbox` stays `podman` for every `draft-pr` write; `process` is still test-only (unit tests and all-repos `observe`) and is not a deployment profile.
 - `observe` is API-only: it never clones repositories and never executes Pi, patchbot, ddslop, or other repository-facing tooling. Sandboxed discovery/workers run only for `draft-pr` repos.
 - `dependency_bots` (optional): named bot-author directories referenced by `dependency_review.authors`, keyed by **provider type** (`github`, `gitea`, `gitlab`). An alias with no list for a referencing repository's provider type, or referenced by no repository, fails config validation; there is no silent fallback to ordinary review.
 - `egress_proxy` is explicit: `socket_path` (Unix domain socket), `model_upstream_url` (origin only, no `/v1`), `model_upstream_token` (`env:`/`file:`), `model_auth_header`, `osv_upstream_url`, `osv_proxy_prefix`, and `allowed_routes`. `agent.proxy_socket` is not a separate setting; the only socket is `egress_proxy.socket_path`, default inside `server.state_dir/run/egress.sock`. The daemon grants the **mapped container UID/GID** access to the socket and parent using `podman unshare` or `setfacl` (not an unmapped host `steward-workers` group). Parent directory `0750` and socket `0660` are used with that mapped ownership, not world access. The worker container uses `--network=none`; an image-provided forwarder maps container-local `127.0.0.1:18765` to the bind-mounted socket. There is no direct internet or other host-loopback route. `model_allowed_methods_paths` permits only inference POSTs; `osv_allowed_methods_paths` permits only read-only OSV lookups (including `/v1/querybatch`) and also requires proxy_token. Upstream redirects are disabled. The daemon starts/stops the proxy, verifies socket/Pi RPC with the exact non-root container UID, and revokes each task token at worker exit. Pi uses `agent.provider`, `agent.model`, the proxy URL + scoped token. Patchbot's `feeds.internal.url` is exactly `http://127.0.0.1:18765/osv`, and the internal OSV adapter sends `Authorization: Bearer <proxy_token>` on that route, so patchbot needs no direct internet.
@@ -390,6 +398,8 @@ New providers require only: adapter module implementing the interface, registry 
 
 - `podman` (required for every `draft-pr`): separate unprivileged UID, only task workspace writable, no daemon config/state/home mounts, no SCM/DSN/model secrets, no peer process access, no new privileges, and **`--network=none`**. Every managed container is labeled with `steward.managed=true`, `steward.state_dir_hash=<sha256(state_dir)>`, `steward.ticket=<work_key>`, and `steward.role=<pi|extract|patchbot|ddslop>` so startup recovery can reliably reap orphaned containers after a crash/SIGKILL. The only external channel is the bind-mounted `egress_proxy.socket`, reached through an image-provided local forwarder. Publisher stays outside the sandbox.
 - `process` is allowed only for API-only `observe` or unit tests and is never a production write profile. There is no production process-mode opt-in.
+
+**Nested rootless Podman (option B, Revision 33).** The daemon itself runs in the delivery image `ghcr.io/omagents/steward` as uid/gid 10001 (subordinate id range `100000:65536` in the image's `/etc/subuid` and `/etc/subgid`), and launches every worker as a nested rootless Podman container **inside the daemon container**. The worker is the same image with its default entrypoint (`steward-forwarder`: `socat` mapping container-local `127.0.0.1:18765` onto the bind-mounted egress socket, then `pi`), run with `--network=none` and a separate user namespace nested inside the daemon's. Worker container storage lives under `/var/lib/steward` (`XDG_DATA_HOME`, a persistent volume). The daemon pod must therefore be granted this security context: `runAsNonRoot: true` with `runAsUser`/`runAsGroup` 10001, `allowPrivilegeEscalation: true` (the setuid `newuidmap`/`newgidmap` must elevate to map the nested user namespace), `seccompProfile: Unconfined`, and `capabilities.add: [SYS_ADMIN]`; docker compose additionally mounts `/dev/fuse` for fuse-overlayfs storage and sets `seccomp=unconfined`. These privileges belong to the daemon container only and exist solely so it can create the untrusted worker's isolation; the worker container receives none of them. The daemon pod needs registry egress to pull the worker image into its nested storage (or a pre-seeded volume). CI proves this end to end: a kind cluster installs the chart with the image built in the same run and `steward doctor` launches the worker through nested rootless Podman (the Pi RPC smoke).
 
 All Pi/helper environments are built from an empty mapping. Only minimal `PATH`/locale and a per-task **scoped model-proxy token** are added. The daemon runs a **Unix-socket egress/model proxy** that attaches real model auth to outbound requests. Workers receive only the container-local `model_proxy_url` and a short-lived task token, never the real model key or host Pi auth directory. The proxy token is revocable, expires after the task, is restricted to the configured model/OSV routes, and enforces per-task request-count (`max_requests_per_task`), token (`max_total_tokens_per_task`), and fallback response-byte (`max_response_bytes_per_task`) budgets so a runaway worker loop cannot burn unbounded model credits; budget exhaustion returns HTTP 429 (`steward_proxy_budget_exceeded`), revokes the task token, and transitions the ticket to `needs_human`.
 
@@ -609,6 +619,10 @@ Run observe, issue reply, issue→draft PR, CI-fix/ready, and trusted review on 
 ### Phase 3 — maintenance and evolution
 
 Enable janitor/security only after scanner failure semantics pass. Enable retro only after memory approval and scheduler/guard tests pass. PostgreSQL multi-instance support requires separate concurrency/migration tests.
+
+### Phase 4 — image, chart, compose delivery (Revision 33)
+
+The deliverable is the single image `ghcr.io/omagents/steward` (daemon + worker roles) deployed only through the Helm chart `charts/steward` or `deploy/compose/docker-compose.yaml`; the systemd unit and pip-install-as-deployment are retired (pip remains a developer workflow). CI/release policy: ordinary pushes to `main` build the image and publish only `ghcr.io/omagents/steward:canary` (pull requests build without pushing); the chart is built **only on release** (git tag `v*` or manual dispatch), which pushes `ghcr.io/omagents/steward:<version>` and `:latest` plus the chart as an OCI artifact `ghcr.io/omagents/charts/steward:<version>`. The release image is pinned by digest (`agent.image`) in production. End-to-end acceptance is the chart-based CI job: a kind cluster installs the chart with the image built in the same run and `steward doctor` exercises nested rootless Podman launching the worker image; this job runs only on non-PR events.
 
 ### Required adversarial tests before real `draft-pr`
 

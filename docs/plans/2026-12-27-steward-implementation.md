@@ -8,7 +8,7 @@
 
 **Tech Stack:** Python 3.12, `httpx`, `PyYAML`, `SQLAlchemy`, `psycopg` (optional Postgres), stdlib `sqlite3`, `git`, Pi JSON-RPC (`pi --mode rpc`), `podman` for untrusted workers, `pytest`.
 
-**Spec:** `docs/specs/2026-12-27-steward-design.md` (Revision 31)
+**Spec:** `docs/specs/2026-12-27-steward-design.md` (Revision 33)
 
 ## Global Constraints
 
@@ -93,6 +93,15 @@ steward/
 ├── containers/
 │   ├── Containerfile      # single delivery image (daemon + worker roles)
 │   └── forwarder.sh
+├── charts/steward/            # Helm chart (the only Kubernetes delivery path)
+│   ├── Chart.yaml
+│   ├── values.yaml
+│   └── templates/             # deployment, configmap, secret, pvc, serviceaccount, _helpers
+├── deploy/compose/docker-compose.yaml  # docker compose delivery (same image)
+├── .github/
+│   └── workflows/
+│       ├── ci.yml             # unprivileged CI: pytest, image build (:canary on main only), sandbox, kind chart E2E, live providers
+│       └── release.yml        # tag v* or manual dispatch: image :<version>/:latest + chart OCI artifact
 ├── prompts/
 │   ├── issue_fix.md
 │   ├── issue_reply.md
@@ -102,7 +111,6 @@ steward/
 │   ├── janitor.md
 │   ├── security_fix.md
 │   └── retro.md
-├── templates/systemd/steward.service
 ├── docs/
 │   ├── specs/2026-12-27-steward-design.md
 │   ├── plans/2026-12-27-steward-implementation.md
@@ -618,6 +626,8 @@ git commit -m "feat(scan): add authorized scanning and waiting-CI reconciliation
 
 ### Task 10: Sandbox, Pi RPC worker, and task workspaces
 
+> **Superseded in Task 20:** the worker image is now the single delivery image `containers/Containerfile` (+ `containers/forwarder.sh`); `containers/worker/` no longer exists.
+
 **Files:**
 - Create: `containers/worker/Containerfile`, `containers/worker/forwarder.sh`, `src/steward/sandbox.py`, `src/steward/pi_rpc.py`, `src/steward/gitops.py`, `tests/test_sandbox_worker.py`
 
@@ -786,6 +796,8 @@ git commit -m "feat(maintenance): add fail-closed security outcomes and guarded 
 ---
 
 ### Task 13: Orchestrator, CLI, recovery, and runbooks
+
+> **Superseded in Task 20:** `templates/systemd/steward.service` is retired; Steward is deployed only via the Helm chart `charts/steward` or `deploy/compose/docker-compose.yaml`.
 
 **Files:**
 - Create: `src/steward/orchestrator.py`, `src/steward/cli.py`, `templates/systemd/steward.service`, `tests/test_orchestrator.py`
@@ -1164,3 +1176,24 @@ Add `src/steward/dep_review.py`, `prompts/dep_review.md`, the `node-semver` runt
 `cd ../omagents.github.io && zola build && python3 build/check_links.py && python3 build/test_docs_examples.py`; any check that cannot run is reported as not verified.
 
 - [ ] **Step 6: Commit** `docs: document dependency-update compatibility review`
+
+### Task 20: Delivery image, Helm chart, docker compose, and release pipeline
+
+**Spec:** `docs/specs/2026-12-27-steward-design.md` §3 (Revision 33), §4, §8, §14 Phase 4
+
+**Files:**
+- Create: `containers/Containerfile`, `containers/forwarder.sh`, `charts/steward/Chart.yaml`, `charts/steward/values.yaml`, `charts/steward/templates/{_helpers.tpl,configmap.yaml,secret.yaml,deployment.yaml,pvc.yaml,serviceaccount.yaml}`, `deploy/compose/docker-compose.yaml`, `.github/workflows/release.yml`, `tests/e2e/ci/kind-values.yaml`
+- Modify: `.github/workflows/ci.yml` (jobs `image`, `sandbox`, `e2e-chart`), `docs/specs/2026-12-27-steward-design.md`, `docs/plans/2026-12-27-steward-implementation.md`, `docs/runbooks/deployment.md`, `AGENTS.md`, `CHANGELOG.md`, `README.md`, `README.zh-cn.md`, `README.ja.md`, `README.ko.md`, `README.tr.md`, website `content/topics/*-steward.md`
+- Remove: `templates/systemd/steward.service`, `containers/worker/`
+
+**Interfaces:**
+- Image `ghcr.io/omagents/steward`: one artifact for both roles. Default `ENTRYPOINT` is the worker forwarder (`steward-forwarder`), `USER 10001:10001`, `XDG_DATA_HOME=/var/lib/steward`, subuid/subgid `steward:100000:65536`; the daemon overrides the entrypoint with `steward run --config /etc/steward/steward.yaml`.
+- Chart `charts/steward`: `image.repository/tag/pullPolicy`, `config` (verbatim `steward.yaml` rendered into a ConfigMap mounted at `/etc/steward/steward.yaml`), `secrets`/`existingSecret` (env for `env:NAME` refs), `persistence` (PVC at `/var/lib/steward`), `podSecurityContext` (`runAsNonRoot`, uid/gid 10001, `seccompProfile: Unconfined`), `containerSecurityContext` (`allowPrivilegeEscalation: true`, `capabilities.add: [SYS_ADMIN]`); `replicas: 1`, `strategy: Recreate`, `automountServiceAccountToken: false`.
+- Compose `deploy/compose/docker-compose.yaml`: same image, `cap_add: [SYS_ADMIN]`, `devices: /dev/fuse`, `security_opt: [seccomp=unconfined, apparmor=unconfined, label=disable]`, `./steward.yaml` read-only at `/etc/steward/steward.yaml`, `.env` for secrets, named volume `steward-data` at `/var/lib/steward`.
+- CI/release: `image` builds `containers/Containerfile` and pushes `:canary` only on push to `main` (PRs build without pushing); `e2e-chart` (non-PR events only) installs the chart on a kind cluster with the in-run image and runs `steward doctor`; `release.yml` (tag `v*` or manual dispatch) pushes `:<version>`/`:latest` and `oci://ghcr.io/omagents/charts/steward`.
+
+- [ ] **Step 1: Build the delivery image and smoke both roles** — `podman build -t localhost/omagents/steward:ci -f containers/Containerfile .`, then `pi --version` and `steward --help` with `--network=none`.
+- [ ] **Step 2: Lint and render the chart** — `helm lint charts/steward && helm template t charts/steward -f tests/e2e/ci/kind-values.yaml >/dev/null`.
+- [ ] **Step 3: Prove option B end to end** — `kind create cluster`, `kind load image-archive`, `helm upgrade --install steward charts/steward -f tests/e2e/ci/kind-values.yaml --wait`, then `kubectl exec deploy/steward -- steward doctor --config /etc/steward/steward.yaml`.
+- [ ] **Step 4: Retire the systemd unit and document the model** — remove `templates/systemd/`; update the spec (Revision 33), this plan, `deployment.md`, `AGENTS.md`, `CHANGELOG.md`, the five READMEs, and the five website pages.
+- [ ] **Step 5: Commit** `feat(delivery): single image, Helm chart, docker compose, and release pipeline`

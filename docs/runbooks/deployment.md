@@ -4,41 +4,94 @@
 
 ## 1. 机器要求
 
-- 生产 `draft-pr` 需要 **Linux**（Podman + 宿主 Unix socket egress_proxy）；macOS 仅用于 observe/本地开发，不支持该 UDS 沙箱拓扑。Python >= 3.12；`git`。Pi 二进制及版本包含在 `agent.image` 固定的容器镜像中，不要求在宿主机登录 Pi。
-- 网络可访问：GitHub/Gitea/GitLab 实例、模型 API。
-- **不需要**安装 DEV_REGISTRY/helm/kind 来跑仓库测试——那些属于目标仓库自己的平台 CI runner。Steward 只读平台 CI 结果。
-- **所有 `draft-pr` 仓库都需要 `podman` 用于 worker 沙箱**（不是运行仓库 CI）：独立低权限 UID、只挂载任务 workspace、不挂载 daemon 配置/状态/HOME、无 SCM/DSN secrets、限制网络出口。`process` 仅用于 observe 或单元测试，不用于生产写操作。
+- **容器运行时**：Kubernetes（通过 Helm chart `charts/steward` 部署）或 docker compose（`deploy/compose/docker-compose.yaml`）。两者都必须允许 daemon 容器使用**选项 B 安全上下文**：`runAsNonRoot`（uid/gid 10001）、`allowPrivilegeEscalation: true`、`seccompProfile: Unconfined`、`capabilities.add: [SYS_ADMIN]`；docker compose 还需挂载 `/dev/fuse`（fuse-overlayfs 存储）。原因：daemon 在自己的容器内以 uid 10001 用**嵌套 rootless Podman** 启动 worker，setuid `newuidmap`/`newgidmap` 必须提权才能映射嵌套的用户命名空间。强制 `no-new-privileges` 或默认 seccomp 的受限环境无法启动 worker，Steward 也就无法执行 `draft-pr`。
+- **内核**：支持非特权用户命名空间（unprivileged user namespaces）的 Linux 内核；镜像内已为 `steward` 用户内置 `steward:100000:65536` 的 subuid/subgid。
+- **网络**：可访问 GitHub/Gitea/GitLab 实例、模型 API，以及镜像仓库（`ghcr.io`）——daemon 首次启动时需要把 worker 镜像（即同一交付镜像）拉入自己的嵌套容器存储（`/var/lib/steward`），除非该卷已预先填充。
+- **持久卷**：`/var/lib/steward`（状态库、工单、记忆、worker 容器存储）；chart 默认 10Gi PVC，compose 默认命名卷 `steward-data`。
+- 宿主机只需容器运行时（Kubernetes + Helm，或 docker compose）；**不需要**单独安装 Python、Pi 或 Podman，它们都在交付镜像 `ghcr.io/omagents/steward` 内。也**不需要**安装 helm/kind 来跑仓库测试——那些属于目标仓库自己的平台 CI runner，Steward 只读平台 CI 结果。
+- 所有 `draft-pr` 仓库都强制 `agent.sandbox: podman`：worker 以独立低权限 UID 在嵌套容器中运行，只挂载任务 workspace、不挂载 daemon 配置/状态/HOME、无 SCM/DSN secrets、`--network=none`。`process` 仅用于 observe 或单元测试，不用于生产写操作，也不是部署方式。
 - 可选：`ddslop`（Go/TS anti-slop 分析）、`patchbot`（依赖漏洞扫描分析）。
 
 ## 2. 安装
 
+交付物只有一个镜像 `ghcr.io/omagents/steward`，同时承担 daemon 与 worker 两种角色（daemon 以 uid 10001 在自己的容器内用嵌套 rootless Podman 启动 worker）。部署方式只有两种：Helm chart 或 docker compose；systemd unit 与 `pip install` 部署已退役（pip 仅作为开发者工作流）。
+
+### 2.1 Helm chart（推荐）
+
+chart 在 release 时以 OCI artifact 发布为 `ghcr.io/omagents/charts/steward:<version>`（chart 仅在 release 时构建，普通 push 只发布镜像 `:canary`）：
+
 ```bash
-cd ~/Sources/steward
-python3.12 -m venv .venv
-. .venv/bin/activate
-pip install -e ".[dev]"
-# 如果用 PostgreSQL 存储：
-pip install -e ".[postgres]"
-# 如果用 GitHub App 凭据（auth_type: github_app，私有仓库推荐；安装 PyJWT[crypto]）：
-pip install -e ".[github-app]"
-steward --help
+helm upgrade --install steward oci://ghcr.io/omagents/charts/steward \
+  --version <v> \
+  -f values.yaml            # 自定义 values（config/secrets/image 等）
+kubectl get pods -l app.kubernetes.io/name=steward
 ```
+
+`values.yaml` 要点（默认值见 `charts/steward/values.yaml`）：
+
+```yaml
+image:
+  repository: ghcr.io/omagents/steward
+  tag: canary                 # 生产环境改为 release 版本号
+config: |                     # 原样渲染为 ConfigMap，挂载到容器内 /etc/steward/steward.yaml
+  version: 1
+  server:
+    state_dir: /var/lib/steward/state
+  storage:
+    backend: sqlite
+    sqlite_path: /var/lib/steward/state/state.db
+  providers: []
+  agent:
+    sandbox: podman
+    image: ghcr.io/omagents/steward:canary   # worker 镜像 = 同一交付镜像；生产环境按 digest 固定
+  repos: []
+secrets:                      # 字面量 secret（stringData），在 config 中以 env:NAME 引用；或改用 existingSecret
+  STEWARD_MODEL_API_KEY: ...
+persistence:
+  enabled: true
+  size: 10Gi
+podSecurityContext:           # 选项 B 安全上下文（见 §1），不要收紧
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  seccompProfile:
+    type: Unconfined
+containerSecurityContext:
+  allowPrivilegeEscalation: true
+  capabilities:
+    add: [SYS_ADMIN]
+```
+
+### 2.2 docker compose
+
+```bash
+mkdir -p ~/steward && cd ~/steward
+# 复制仓库中的 deploy/compose/docker-compose.yaml 到本目录，并准备：
+#   ./steward.yaml —— Steward 配置（参考 config/steward.example.yaml），只读挂载到 /etc/steward/steward.yaml
+#   .env          —— provider/model secrets，供 steward.yaml 中的 env:NAME 引用
+docker compose -f docker-compose.yaml up -d
+docker compose -f docker-compose.yaml logs -f steward
+```
+
+compose 文件已声明选项 B 所需的 `cap_add: [SYS_ADMIN]`、`devices: /dev/fuse`、`security_opt: [seccomp=unconfined, apparmor=unconfined, label=disable]`，并把命名卷 `steward-data` 挂载到 `/var/lib/steward`。生产环境把 `image:` 改为 digest 固定的 release 版本。
+
+两种方式都以 `steward run --config /etc/steward/steward.yaml` 启动 daemon；交付镜像的默认 entrypoint 是 **worker** 角色（forwarder + Pi），由 chart/compose 覆盖为 daemon 角色。
 
 ## 3. 配置 providers 和 repos
 
-创建 `~/.config/steward/config.yaml`（参考 `config/steward.example.yaml`）：
+配置文件就是 `steward.yaml`（参考 `config/steward.example.yaml`）：Helm 部署写入 values 的 `config`（渲染为 ConfigMap，容器内路径 `/etc/steward/steward.yaml`），compose 部署放在与 compose 文件同目录的 `./steward.yaml`。容器内的状态路径固定为持久卷 `/var/lib/steward/...`，不再使用宿主家目录：
 
 ```yaml
 version: 1
 server:
   name: steward
-  state_dir: ~/.local/state/steward
+  state_dir: /var/lib/steward/state
   poll_interval_seconds: 60
   log_level: info
 
 storage:
   backend: sqlite              # sqlite（默认，零运维）| postgres（可选，MVP 单写者）
-  sqlite_path: ~/.local/state/steward/state.db
+  sqlite_path: /var/lib/steward/state/state.db
   postgres_dsn: env:STEWARD_DATABASE_URL
 
 providers:
@@ -66,7 +119,7 @@ agent:
   runtime: pi-rpc
   timeout_seconds: 3600
   sandbox: podman          # 所有 draft-pr 写操作必须；process 仅 observe/测试
-  image: <pinned-image-digest>  # 固定 Pi 和工具版本
+  image: ghcr.io/omagents/steward@sha256:<digest>  # 交付镜像本身（daemon + worker）；生产按 digest 固定，首次启动时拉入嵌套容器存储
   provider: openai                 # 上游/鉴权 provider
   api_protocol: openai-responses   # Pi 协议：openai-completions|openai-responses|anthropic-messages
   model: gpt-5.4
@@ -75,7 +128,7 @@ agent:
   proxy_token_ttl_seconds: 3600  # worker 只拿短期代理 token，不拿真实模型 key
 
 egress_proxy:
-  socket_path: ~/.local/state/steward/run/egress.sock  # daemon 创建；父目录 0750，socket 0660，按映射后的容器 UID/GID 授权（podman unshare 或 setfacl）
+  socket_path: /var/lib/steward/state/run/egress.sock  # daemon 创建；父目录 0750，socket 0660，按映射后的容器 UID/GID 授权（podman unshare 或 setfacl）
   model_upstream_url: https://api.openai.com  # 仅 origin，不重复 /v1
   model_upstream_token: env:STEWARD_MODEL_API_KEY
   model_auth_header: Authorization
@@ -107,14 +160,14 @@ repos:
 ```
 
 Token 支持三种写法：
-- `env:VAR_NAME`（推荐）：启动 steward 时环境里有该变量；
+- `env:VAR_NAME`（推荐）：daemon 容器环境里有该变量（Helm：写入 values `secrets` 或 `existingSecret`；compose：写入 `.env`）；
 - `file:/path/to/token`：从文件读取（`chmod 600`）；
 - 字面量：仅本地临时测试，注意配置文件权限 `chmod 600`，绝不提交到 git。
 
 Token 权限建议：
 - **GitHub 凭据（按公开/私有仓库区分；部署前由 `steward doctor` 实测 `check-runs` 验证）**：
   - 按 GitHub 官方 REST API 文档，用户级 fine-grained PAT **不支持** Checks API（`GET /commits/{ref}/check-runs`），在**私有仓库**上会返回 HTTP 403（公开仓库因为公开可读而可能掩盖此问题）。
-  - **私有仓库（推荐）**：使用 `auth_type: github_app`（需安装 `pip install -e ".[github-app]"` 提供 `PyJWT[crypto]`；自动签发与刷新 1 小时 installation token，并在每次 Git HTTPS clone/push 前由 daemon `askpass` 主动续期，动态 token 同样纳入日志/出站脱敏），最小权限：目标仓库 `contents: write`、`pull_requests: write`、`issues: write`、`checks: read`、`statuses: read`（Commit statuses: Read-only）、`actions: read`、`metadata: read`（可选 `administration: read` 用于 `doctor` 自动校验 workflow 默认只读权限）；不需要 `workflow` 写权限。`check_auth` 通过 `GET /app` 解析 `{slug}[bot]` 身份。
+  - **私有仓库（推荐）**：使用 `auth_type: github_app`（交付镜像已内置 `PyJWT[crypto]`；自动签发与刷新 1 小时 installation token，并在每次 Git HTTPS clone/push 前由 daemon `askpass` 主动续期，动态 token 同样纳入日志/出站脱敏），最小权限：目标仓库 `contents: write`、`pull_requests: write`、`issues: write`、`checks: read`、`statuses: read`（Commit statuses: Read-only）、`actions: read`、`metadata: read`（可选 `administration: read` 用于 `doctor` 自动校验 workflow 默认只读权限）；不需要 `workflow` 写权限。`check_auth` 通过 `GET /app` 解析 `{slug}[bot]` 身份。
   - **私有仓库备选**：专用 bot 账号的 classic PAT（仅 `repo` scope，绝不授予 `workflow` scope，并通过专用 bot 账号仅向白名单仓库授予协作者权限限制影响面）。
   - **公开仓库（如 openstor 试点）**：可使用 fine-grained PAT（`contents: write`、`pull_requests: write`、`issues: write`、`statuses: read`、`actions: read`、`metadata: read`，无 `workflow` 写权限），前提是 `steward doctor` 对每个目标仓库实测 `GET /commits/{ref}/check-runs` 返回 200；遇到 403 时 `doctor` 会 fail closed 并提示切换 `github_app` 或专用 bot classic PAT。
 - GitLab token：`draft-pr` 必须 `api` 才能创建 MR、发 note、改 label、转 draft（REST v4 没有布尔 `draft` 字段，Steward 用 `Draft: ` 标题前缀并在写后回读校验）；`read_api` 仅 observe，不能用于 `draft-pr` 写操作；`write_repository` 只负责 Git-over-HTTP push，不能代替 API 写权限。另需读取 MR/pipeline/job trace/bridges，并校验受保护的 `CI_JOB_TOKEN` 范围与 protected tags。受保护环境审批等待（`blocked`）或无 `allow_failure` 的 manual job 可通过仓库 `approval_gated_checks` 豁免，`waiting_for_resource`（resource group 锁）不属于人工审批门、默认保持阻塞。Publisher 会对所有 GitLab 出站 note/review/MR 标题与正文执行 quick-action（`/` 行首命令）和 chat-ops 中和，防止 prompt injection 触发 `/approve`、`/merge` 或 `/label`。
@@ -135,7 +188,7 @@ Token 权限建议：
 ## 3.2 模型代理与沙箱
 
 - daemon 按 `egress_proxy.socket_path` 在宿主 Unix domain socket 启动出口/模型代理。worker 容器使用 `--network=none`，通过镜像内 forwarder 把容器内 `127.0.0.1:18765` 转发到该 socket；真实模型 key 只存在 daemon 侧。worker 通过 `model_proxy_url` + 每任务短期代理 token 调用模型，**不要**把宿主 Pi auth 目录或真实模型 key 挂载进容器。doctor 会在 `egress_proxy.socket_path` 同目录创建独立的 `egress-doctor-<pid>.sock`（相同映射权限）执行 Pi RPC 冒烟检查，退出只删除自己的临时 socket，绝不绑定或 unlink 正在运行的 daemon socket；worker 退出即撤销该任务 token。
-- socket 权限保留 daemon 用户所有权，通过 worker GID 或 POSIX ACL 授权，不依赖宿主 GID 映射。以下命令作用于**宿主** `egress_proxy.socket_path`（示例 `~/.local/state/steward/run/egress.sock`），不是容器内 `agent.container_socket_path=/run/steward/egress.sock`：容器 UID/GID 固定为 10001 时，执行 `podman unshare chown 0:10001 ~/.local/state/steward/run` + `podman unshare chmod 0750 ~/.local/state/steward/run`，socket 创建后执行 `podman unshare chown 0:10001 ~/.local/state/steward/run/egress.sock` + `podman unshare chmod 0660 ~/.local/state/steward/run/egress.sock`；或等价 ACL：父目录只给 traverse 权限 `setfacl -m u:<host_worker_uid>:--x,g:<host_worker_gid>:--x ~/.local/state/steward/run`，socket 给读写 `setfacl -m u:<host_worker_uid>:rw,g:<host_worker_gid>:rw ~/.local/state/steward/run/egress.sock`，绝不在父目录授予 `w`/unlink 权限。rootless 映射公式是 `subuid_start + container_uid - 1`（例如 `100000 + 10001 - 1 = 110000`），container UID 0 才是宿主 daemon UID；应通过 `podman unshare stat -c '%u:%g' ...` 或 `/etc/subuid`/`/etc/subgid` 实测，不要写死。不要把整个 run 目录 chown 给 worker，否则 daemon 重启时可能失去 unlink/restart 权限。
+- socket 权限保留 daemon 用户所有权，通过 worker GID 或 POSIX ACL 授权，不依赖宿主 GID 映射。以下命令作用于 **daemon 容器内**（选项 B 下即 daemon 自己的容器，不是 Kubernetes 节点或 compose 宿主机）的 `egress_proxy.socket_path`（示例 `/var/lib/steward/state/run/egress.sock`），不是容器内 `agent.container_socket_path=/run/steward/egress.sock`：容器 UID/GID 固定为 10001 时，执行 `podman unshare chown 0:10001 /var/lib/steward/state/run` + `podman unshare chmod 0750 /var/lib/steward/state/run`，socket 创建后执行 `podman unshare chown 0:10001 /var/lib/steward/state/run/egress.sock` + `podman unshare chmod 0660 /var/lib/steward/state/run/egress.sock`；或等价 ACL：父目录只给 traverse 权限 `setfacl -m u:<host_worker_uid>:--x,g:<host_worker_gid>:--x /var/lib/steward/state/run`，socket 给读写 `setfacl -m u:<host_worker_uid>:rw,g:<host_worker_gid>:rw /var/lib/steward/state/run/egress.sock`，绝不在父目录授予 `w`/unlink 权限。rootless 映射公式是 `subuid_start + container_uid - 1`（例如 `100000 + 10001 - 1 = 110000`），container UID 0 才是宿主 daemon UID；应通过 `podman unshare stat -c '%u:%g' ...` 或 `/etc/subuid`/`/etc/subgid` 实测，不要写死。不要把整个 run 目录 chown 给 worker，否则 daemon 重启时可能失去 unlink/restart 权限。
 - `model_auth_header` 与 provider 映射明确（OpenAI 用 `Authorization: Bearer`，Anthropic 用 `x-api-key`）；`/osv` 代理前缀在规范化时剥离，按 `/v1/...` 匹配 allowlist，禁止重复 `/v1`、路径穿越和上游重定向。
 - 代理 token 必须可撤销、过期、仅允许配置好的模型路由，并受单任务 `max_requests_per_task` / `max_total_tokens_per_task` / `max_response_bytes_per_task` 预算约束（超限立即撤销 token 并转 `needs_human`）；容器只挂任务 workspace，使用独立低权限 UID，并打上 `steward.managed=true` / `steward.state_dir_hash` / `steward.ticket` 标签（daemon 启动时在恢复工单前自动 `podman rm -f` 清理上次异常退出遗留的孤儿容器）。Pi 退出后先撤销 token 并强制删除工作容器，再在新的只读无网提取容器（`--read-only`、`repo/` 以 `:ro` 挂载、通过有界 `/tmp` tmpfs 承载临时 Git index/objects 相对起始 `<base_sha>` 提取）中通过有界 stdout 管道（`max_patch_bytes`）流式导出 patch，同时覆盖新增未跟踪文件与容器内提交，且避免宿主机直接读取 worker 可写目录中的符号链接或 FIFO。
 - 使用 `--network=none` 和挂载的 Unix socket 作为 MVP 网络边界，不需要宿主 nftables 规则。daemon 用 `podman unshare` 或 `setfacl` 给映射后的容器 UID/GID 授予 socket 访问权限（不要使用未映射的宿主组名）。
@@ -143,19 +196,17 @@ Token 权限建议：
 
 ## 4. 启动前检查
 
+以下 CLI 在 daemon 容器内执行（Helm：`kubectl exec deploy/steward -- steward ...`；compose：`docker compose -f docker-compose.yaml exec steward steward ...`），配置路径固定为 `/etc/steward/steward.yaml`。secret 由 chart 的 `secrets`/`existingSecret` 或 compose 的 `.env` 注入容器环境，不写进配置文件：
+
 ```bash
-export STEWARD_GITHUB_TOKEN=...
-export STEWARD_GITEA_TOKEN=...
-export STEWARD_GITLAB_TOKEN=...
-export STEWARD_MODEL_API_KEY=...
-steward validate-config --config ~/.config/steward/config.yaml
+steward validate-config --config /etc/steward/steward.yaml
 #  fresh install: writer lock 下执行 DDL；doctor/scan/memory 不会并发迁移
-steward db migrate --config ~/.config/steward/config.yaml
-steward doctor --config ~/.config/steward/config.yaml
-steward scan --once --kind issue --config ~/.config/steward/config.yaml
+steward db migrate --config /etc/steward/steward.yaml
+steward doctor --config /etc/steward/steward.yaml
+steward scan --once --kind issue --config /etc/steward/steward.yaml
 ```
 
-- `doctor` 会以只读模式检查 `schema_migrations` 迁移状态（不并发执行 DDL），调用 provider 校验 token、每个仓库的可访问性、GitHub `check-runs` 读取能力（403 直接失败）和默认 workflow 权限（`draft-pr` 若为 `write` 直接失败，无权限读取时显式告警），并在固定镜像内校验 `pi --help` 参数后启动临时 `egress_proxy` 做 Pi RPC/`agent_settled` 冒烟检查，不打印 token。
+- `doctor` 会以只读模式检查 `schema_migrations` 迁移状态（不并发执行 DDL），调用 provider 校验 token、每个仓库的可访问性、GitHub `check-runs` 读取能力（403 直接失败）和默认 workflow 权限（`draft-pr` 若为 `write` 直接失败，无权限读取时显式告警），并在固定镜像内校验 `pi --help` 参数后启动临时 `egress_proxy` 做 Pi RPC/`agent_settled` 冒烟检查——该检查通过 daemon 容器内的嵌套 rootless Podman 启动 worker 镜像（首次会从 registry 拉取），不打印 token。
 - `scan --once` 只读扫描，不写任何分支/评论/标签；先确认 observation 结果正常。
 - 使用 `steward memory search --query "..."` 可检查记忆检索是否返回预期条目。
 
@@ -163,56 +214,49 @@ steward scan --once --kind issue --config ~/.config/steward/config.yaml
 
 ```bash
 # 查看 needs_human/superseded/waiting_ci 工单
-steward ticket list --config ~/.config/steward/config.yaml
+steward ticket list --config /etc/steward/steward.yaml
 # 先从 provider 移除 steward:needs-human / steward:skip（reset 前仍拒绝带 stop label 的工单）
 # 移除 provider 标签不会解除本地 terminal suppression；必须显式 reset
-steward ticket reset --work-key '<work_key>' --config ~/.config/steward/config.yaml
+steward ticket reset --work-key '<work_key>' --config /etc/steward/steward.yaml
 # 人类关闭但未合并的 Steward PR/MR 如需重新实现（生成新分支与新 Draft PR）：
-steward ticket reset --work-key '<issue_or_maintenance_work_key>' --reopen-closed-cr --config ~/.config/steward/config.yaml
+steward ticket reset --work-key '<issue_or_maintenance_work_key>' --reopen-closed-cr --config /etc/steward/steward.yaml
 # steward/ 分支 live head 已不同于最近 published/adopted head 时：
-steward ticket reset --work-key '<work_key>' --adopt-head '<sha>' --config ~/.config/steward/config.yaml
+steward ticket reset --work-key '<work_key>' --adopt-head '<sha>' --config /etc/steward/steward.yaml
 # clean reset 后、尚无新 generation 工单时人类又 push 了新 head：只记录 adoption，不再递增 watermark
-steward ticket adopt-head --repo '<repo_key>' --cr <number> --sha '<sha>' --config ~/.config/steward/config.yaml
+steward ticket adopt-head --repo '<repo_key>' --cr <number> --sha '<sha>' --config /etc/steward/steward.yaml
 # 记忆审批/拒绝
-steward memory list --pending --config ~/.config/steward/config.yaml
-steward memory approve --id <id> --config ~/.config/steward/config.yaml
-steward memory reject --id <id> --config ~/.config/steward/config.yaml
+steward memory list --pending --config /etc/steward/steward.yaml
+steward memory approve --id <id> --config /etc/steward/steward.yaml
+steward memory reject --id <id> --config /etc/steward/steward.yaml
 ```
 
-`ticket reset` 会在同一逻辑目标仍有 active ticket、或命名 ticket 属于旧 reset generation 时拒绝操作；普通 `ticket reset`（不带 `--reopen-closed-cr`）对已关闭 CR 会直接拒绝，若未合并则提示使用 `--reopen-closed-cr`。`--reopen-closed-cr` 允许对任意终态（`done`/`needs_human`/`failed`/`superseded`）的 `issue`/`janitor`/`security` 父工单使用，且仅在远端 CR 确认已关闭且未合并（`merged=false`）、父目标与旧 CR 均无活跃工单时生效，已合并 CR 始终拒绝。`adopt-head` 会校验 live same-repo CR head。注意：`steward:ready` / `steward:reply` 标签仅接受具备仓库写权限的维护者添加（triage/模板自动标签/bot 自贴均被拒绝），且贴标后非写权限用户编辑标题或正文、或新增评论均不会被信任执行（Gitea 若无已验证的正文编辑历史 API，贴标后出现 `updated_at` 变更会 fail closed，需维护者确认后重新贴标）。手动执行 `steward retro --once` 需要持有单写者锁，若 `steward` 常驻服务正在运行，请先 `sudo systemctl stop steward` 再执行。
+`ticket reset` 会在同一逻辑目标仍有 active ticket、或命名 ticket 属于旧 reset generation 时拒绝操作；普通 `ticket reset`（不带 `--reopen-closed-cr`）对已关闭 CR 会直接拒绝，若未合并则提示使用 `--reopen-closed-cr`。`--reopen-closed-cr` 允许对任意终态（`done`/`needs_human`/`failed`/`superseded`）的 `issue`/`janitor`/`security` 父工单使用，且仅在远端 CR 确认已关闭且未合并（`merged=false`）、父目标与旧 CR 均无活跃工单时生效，已合并 CR 始终拒绝。`adopt-head` 会校验 live same-repo CR head。注意：`steward:ready` / `steward:reply` 标签仅接受具备仓库写权限的维护者添加（triage/模板自动标签/bot 自贴均被拒绝），且贴标后非写权限用户编辑标题或正文、或新增评论均不会被信任执行（Gitea 若无已验证的正文编辑历史 API，贴标后出现 `updated_at` 变更会 fail closed，需维护者确认后重新贴标）。手动执行 `steward retro --once` 需要持有单写者锁，若常驻 daemon 正在运行，请先把 Deployment 缩容为零副本（`kubectl scale deployment/steward --replicas=0`）或执行 `docker compose -f docker-compose.yaml stop steward`，执行完再恢复。
 
 ## 5. 运行方式
 
-### 5.1 systemd（推荐）
+常驻运行只有两种方式，二者都只允许单个 writer 实例访问同一状态目录/数据库（chart 为 `replicas: 1` + `strategy: Recreate`；compose 为单个服务）。
 
-参考 `templates/systemd/steward.service`：
-
-```bash
-sudo cp templates/systemd/steward.service /etc/systemd/system/steward.service
-# 按实际路径/用户修改 ExecStart、EnvironmentFile
-sudo systemctl daemon-reload
-sudo systemctl enable --now steward
-journalctl -u steward -f
-```
-
-建议使用专用用户运行，环境变量放 `EnvironmentFile=/etc/steward/env`（`chmod 600`）。rootless Podman 还需先配置：
+### 5.1 Helm chart（推荐）
 
 ```bash
-# 为专用用户分配 subuid/subgid（由管理员写入 /etc/subuid、/etc/subgid，例如 steward:100000:65536）
-sudo loginctl enable-linger <steward-user>
-# 系统 unit 中设置（或改用 systemd --user service）：
-# Environment=XDG_RUNTIME_DIR=/run/user/%U
-# ExecStart 前置确保 /run/user/%U 存在且 podman info 能运行
+helm upgrade --install steward oci://ghcr.io/omagents/charts/steward --version <v> -f values.yaml
+kubectl logs -f deploy/steward
 ```
 
-`/etc/subuid` + `/etc/subgid` 必须覆盖 `agent.container_uid/container_gid`；socket/home 的 UID 映射按 `subuid_start + container_uid - 1` 实测。`templates/systemd/steward.service` 应包含对应 `Environment=XDG_RUNTIME_DIR=/run/user/%U`，并在部署前以该用户执行 `podman info` 验证。
+chart 已内置选项 B 安全上下文（`runAsNonRoot` uid/gid 10001、`allowPrivilegeEscalation: true`、`seccompProfile: Unconfined`、`capabilities.add: [SYS_ADMIN]`）和 `/var/lib/steward` PVC。不要把这些值改回 `allowPrivilegeEscalation: false` 或 `RuntimeDefault`——setuid `newuidmap` 必须提权才能映射嵌套用户命名空间，否则 `steward doctor` 会在 Podman 冒烟检查处 fail closed。
 
-### 5.2 临时/单次运行
+### 5.2 docker compose
 
 ```bash
-steward run --once --config ~/.config/steward/config.yaml   # 跑一轮扫描+任务，适合 cron
-steward run --config ~/.config/steward/config.yaml          # 常驻轮询（带单实例锁）
+docker compose -f docker-compose.yaml up -d
+docker compose -f docker-compose.yaml logs -f steward
 ```
+
+compose 已声明 `cap_add: [SYS_ADMIN]`、`devices: /dev/fuse`、`security_opt: [seccomp=unconfined, apparmor=unconfined, label=disable]`；宿主机 docker 必须允许这些选项且 `/dev/fuse` 存在。
+
+### 5.3 手动 CLI
+
+`steward run --once`、`steward scan --once`、`steward ticket ...`、`steward memory ...` 等 CLI 通过 `kubectl exec deploy/steward -- steward ...` 或 `docker compose -f docker-compose.yaml exec steward steward ...` 在容器内执行；不再支持宿主机 systemd unit 或裸进程部署。`run --once` 与常驻 daemon 共享同一写锁，常驻 daemon 运行时不要并发执行。
 
 ## 6. 首次启用顺序
 
@@ -243,11 +287,13 @@ Steward 不创建 CI workflow，也不执行仓库测试。每个接入的仓库
 
 ## 8. 回滚与停止
 
-- 立即停止：`sudo systemctl stop steward`；
+- 立即停止：Helm `kubectl scale deployment/steward --replicas=0`（保留 PVC 与状态）；compose `docker compose -f docker-compose.yaml stop steward`；
+- 回滚到上一版本：Helm `helm history steward` 后 `helm rollback steward <revision>`；compose 把 `image:` 改回上一个 digest 固定的 release 版本后 `docker compose -f docker-compose.yaml up -d`；
+- 固定镜像：`agent.image`（worker 镜像）生产环境按 digest 固定（`ghcr.io/omagents/steward@sha256:...`），回滚即切回上一个 digest；daemon 镜像在 Helm 中用 release 版本号（`image.tag`）、在 compose 中用 digest 固定。`:canary` 仅用于跟踪 `main`，不要用于生产；
 - 全局观察模式：把所有仓库 `mode` 改回 `observe` 并重启；
-- 单仓库停止：从 `config.yaml` 的 `repos` 移除，或加 `steward:skip` label；
+- 单仓库停止：从 `steward.yaml` 的 `repos` 移除，或加 `steward:skip` label；
 - 正在处理的 PR：加 `steward:needs-human`；
-- 轮换 token：更新环境变量后重启服务。
+- 轮换 token：更新 chart `secrets`/`existingSecret` 或 `.env` 后重启。
 
 ## 已实现运行时命令
 

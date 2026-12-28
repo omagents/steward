@@ -15,11 +15,13 @@
 
 ## 2. 每周 retro 流程
 
-> **单写者锁提示**：`steward retro --once` 与常驻 `steward run` 共享同一 state-dir flock 和数据库写锁。若 systemd 常驻服务正在运行，直接手动执行 `steward retro --once` 会因锁被占用而失败；请让常驻 daemon 按周期自动触发，或先停止服务再手动运行：
+> **单写者锁提示**：`steward retro --once` 与常驻 `steward run` 共享同一 state-dir flock 和数据库写锁。若常驻 daemon 正在运行，直接手动执行 `steward retro --once` 会因锁被占用而失败；请让常驻 daemon 按周期自动触发，或先停止常驻 daemon、用同一镜像与状态卷跑一次性任务后再恢复（CLI 在容器内执行，见 `deployment.md` §5.3）：
 > ```bash
-> sudo systemctl stop steward
-> steward retro --once --config ~/.config/steward/config.yaml
-> sudo systemctl start steward
+> # compose：先停常驻 daemon，再用同一镜像/卷跑一次性任务，完成后恢复
+> docker compose -f docker-compose.yaml stop steward
+> docker compose -f docker-compose.yaml run --rm steward steward retro --once --config /etc/steward/steward.yaml
+> docker compose -f docker-compose.yaml up -d steward
+> # Helm：先把 Deployment 缩容为零副本，再用同一镜像与 PVC 启动一次性 Pod 执行同一条命令，完成后恢复
 > ```
 
 1. 从配置的存储后端（SQLite 或 PostgreSQL）读取最近 7 天 tickets/runs 摘要（合并/关闭/拒绝、`needs-human` 原因、平台 CI 失败次数、review 评论）；

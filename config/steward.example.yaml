@@ -34,7 +34,7 @@ providers:
 agent:
   runtime: pi-rpc
   sandbox: podman
-  image: registry.example.com/steward/worker@sha256:0000000000000000000000000000000000000000000000000000000000000000
+  image: ghcr.io/omagents/steward@sha256:0000000000000000000000000000000000000000000000000000000000000000  # the delivery image itself (daemon + worker roles); pin the digest
   container_uid: 10001
   container_gid: 10001
   container_socket_path: /run/steward/egress.sock

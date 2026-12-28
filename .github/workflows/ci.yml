@@ -234,6 +234,11 @@ jobs:
       - name: GitLab startup logs (on failure)
         if: failure()
         run: docker compose logs --tail 300 gitlab || true
+      - name: Host-side HTTP probes (diagnostics)
+        run: |
+          for p in / /-/readiness /-/health /api/v4/version; do
+            printf '%-18s %s\n' "$p" "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:18080$p")"
+          done
       - name: Provision root/writer tokens, group, project, and runner
         run: tests/e2e/ci/provision-gitlab.sh >> "$GITHUB_ENV"
       - name: Start the shell runner

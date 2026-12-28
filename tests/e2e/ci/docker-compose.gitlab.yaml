@@ -16,8 +16,11 @@ services:
       GITLAB_ROOT_PASSWORD: ${GITLAB_ROOT_PASSWORD:?required}
       # GITLAB_ROOT_PASSWORD already sets the initial root password; keep
       # gitlab.rb to the listen/port settings this topology needs.
+      # external_url must be the URL the job VM uses: GitLab answers requests
+      # whose Host does not match it with 404. The runner container reaches
+      # GitLab through the compose network via its own url/clone_url instead.
       GITLAB_OMNIBUS_CONFIG: |
-        external_url 'http://gitlab'
+        external_url 'http://127.0.0.1:18080'
         nginx['listen_port'] = 80
         gitlab_rails['gitlab_shell_ssh_port'] = 2222
         prometheus['enable'] = false
