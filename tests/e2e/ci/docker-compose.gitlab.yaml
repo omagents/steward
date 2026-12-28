@@ -37,7 +37,7 @@ services:
       start_period: 120s
 
   runner:
-    image: docker.io/gitlab/gitlab-runner:17.5.2-alpine
+    image: docker.io/gitlab/gitlab-runner:alpine-v17.5.2
     container_name: steward-e2e-gitlab-runner
     depends_on:
       gitlab:
