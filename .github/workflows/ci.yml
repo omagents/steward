@@ -59,13 +59,52 @@ jobs:
   # Real rootless podman, real git: hook/filter non-execution, sandbox
   # isolation, and no canary secret in environments, artifacts, or outbound
   # bodies (tests/integration/test_real_git_podman.py).
+  # Build the single delivery image once per run. On push to main it is also
+  # published as ghcr.io/omagents/steward:canary; releases publish :<version>.
+  image:
+    name: image
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/omagents/steward
+      CI_TAG: localhost/omagents/steward:ci
+    steps:
+      - uses: actions/checkout@v7
+      - name: Rootless podman is available
+        run: podman --version
+      - name: Build
+        run: podman build -t "${CI_TAG}" -f containers/Containerfile .
+      - name: Smoke (both roles)
+        run: |
+          podman run --rm --network=none --entrypoint pi "${CI_TAG}" --version
+          podman run --rm --network=none --entrypoint steward "${CI_TAG}" --help >/dev/null
+          podman run --rm --network=none --entrypoint python "${CI_TAG}" -c "from steward.prompts import TEMPLATE_NAMES, load_template; [load_template(n) for n in TEMPLATE_NAMES]"
+      - name: Save image artifact
+        run: podman save -o steward-image.tar "${CI_TAG}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: steward-image
+          path: steward-image.tar
+          retention-days: 1
+      - name: Push canary (push to main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "${GITHUB_TOKEN}" | podman login ghcr.io -u "${{ github.actor }}" --password-stdin
+          podman tag "${CI_TAG}" "${IMAGE}:canary"
+          podman push "${IMAGE}:canary"
+
   sandbox:
     name: podman sandbox
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    needs: image
     env:
-      PI_VERSION: "1.12.0" # the version the RPC flags were verified against; deployments pin by digest
-      STEWARD_TEST_WORKER_IMAGE: localhost/steward-test-worker:ci
+      STEWARD_TEST_WORKER_IMAGE: localhost/omagents/steward:ci
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -82,8 +121,11 @@ jobs:
             podman system migrate >/dev/null 2>&1 || true
           fi
           podman --version && podman info --format '{{.Host.Security.Rootless}}'
-      - name: Build the worker image from the production Containerfile
-        run: podman build -t "${STEWARD_TEST_WORKER_IMAGE}" --build-arg "PI_VERSION=${PI_VERSION}" -f containers/worker/Containerfile containers/worker
+      - uses: actions/download-artifact@v4
+        with:
+          name: steward-image
+      - name: Load the delivery image (worker role)
+        run: podman load -i steward-image.tar
       - name: Test
         env:
           STEWARD_RUN_SANDBOX_TESTS: "1"
@@ -131,7 +173,7 @@ jobs:
     timeout-minutes: 45
     env:
       COMPOSE_FILE: tests/e2e/ci/docker-compose.gitlab.yaml
-      GITLAB_ROOT_PASSWORD: steward-e2e-root-pw
+      GITLAB_ROOT_PASSWORD: "Qz7!fx4Tm9^Lp2Wk8"
       RUNNER_CONFIG_DIR: ${{ github.workspace }}/.gitlab-runner-e2e
     steps:
       - uses: actions/checkout@v7

@@ -65,7 +65,7 @@ def test_real_git_and_podman_sandbox_isolation_and_extraction(tmp_path: Path):
     assert proc.returncode == 0, proc.stderr
 
     # The probe must rely only on what the production worker image guarantees.
-    # That image is node-based (containers/worker/Containerfile) and carries no
+    # That image (containers/Containerfile) is the delivery image; it carries no
     # python, so the direct-egress check uses node's net module.
     probe_js = "\n".join(
         [

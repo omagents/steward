@@ -90,8 +90,8 @@ steward/
 │   ├── retro.py
 │   ├── orchestrator.py
 │   └── cli.py
-├── containers/worker/
-│   ├── Containerfile
+├── containers/
+│   ├── Containerfile      # single delivery image (daemon + worker roles)
 │   └── forwarder.sh
 ├── prompts/
 │   ├── issue_fix.md

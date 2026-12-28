@@ -31,7 +31,7 @@ steward/
 └── SECURITY.md
 ```
 
-The planned runtime layout (`src/steward/`, `providers/`, `containers/worker/`, `prompts/`, `tests/`) is defined in the implementation plan.
+The planned runtime layout (`src/steward/`, `providers/`, `containers/`, `prompts/`, `tests/`) is defined in the implementation plan.
 
 ## Safety and Review Rules
 

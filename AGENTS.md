@@ -128,7 +128,7 @@ steward/
 └── SECURITY.md
 ```
 
-Planned implementation layout is defined in `docs/plans/2026-12-27-steward-implementation.md` §File Structure: `src/steward/` modules, `providers/` adapters, `containers/worker/`, `prompts/`, `templates/systemd/`, `config/steward.example.yaml`, `pyproject.toml`, and `tests/`. Treat that plan as the source of truth for module names and task boundaries.
+Planned implementation layout is defined in `docs/plans/2026-12-27-steward-implementation.md` §File Structure: `src/steward/` modules, `providers/` adapters, `containers/` (single delivery image), `prompts/`, `templates/systemd/`, `config/steward.example.yaml`, `pyproject.toml`, and `tests/`. Treat that plan as the source of truth for module names and task boundaries.
 
 ## Development and Verification
 

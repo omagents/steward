@@ -1,0 +1,91 @@
+# syntax=docker/dockerfile:1
+# Steward delivery image: one artifact for both roles (design spec Revision 33).
+#
+#   daemon : python 3.12 + steward + podman (nested rootless, option B) + git
+#            for the trusted Publisher
+#   worker : the SAME image run as uid 10001 with --network=none and the
+#            forwarder entrypoint (node + pi + git + socat)
+#
+# Published to ghcr.io/omagents/steward as :canary on every push to main and
+# as :<version> on release. Deployments pin the digest (agent.image).
+ARG PYTHON_VERSION=3.12
+ARG NODE_VERSION=22
+ARG PI_VERSION=1.12.0
+
+# ---- node + pi (built once, carried over as files) --------------------------------
+FROM node:${NODE_VERSION}-bookworm-slim AS node
+# Only the node runtime and npm are carried over; no Debian packages from
+# this stage leak into the final image.
+
+FROM python:${PYTHON_VERSION}-slim-bookworm AS build
+ARG PI_VERSION
+COPY --from=node /usr/local/bin/node /usr/local/bin/node
+COPY --from=node /usr/local/lib/node_modules /usr/local/lib/node_modules
+RUN ln -sf /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+    && ln -sf /usr/local/lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
+    && npm install -g "@earendil-works/pi-coding-agent@${PI_VERSION}" \
+    && pi --version
+
+# ---- runtime -----------------------------------------------------------------------
+FROM python:${PYTHON_VERSION}-slim-bookworm AS runtime
+ARG PI_VERSION
+# podman + fuse-overlayfs + uidmap: nested rootless podman for the sandbox
+# (option B); acl/git for the Publisher; socat for the worker forwarder.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        podman fuse-overlayfs uidmap acl \
+        git git-lfs openssh-client \
+        socat ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/*
+
+# Copy node_modules as a tree, then recreate the bin symlinks here: `COPY` of a
+# symlinked file dereferences it, which would break the packages' relative
+# requires. The pi link target comes from the package's own `bin` field.
+COPY --from=build /usr/local/bin/node /usr/local/bin/node
+COPY --from=build /usr/local/lib/node_modules /usr/local/lib/node_modules
+RUN ln -sf /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+    && ln -sf /usr/local/lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
+    && node -e "const fs=require('fs');const p=require('/usr/local/lib/node_modules/@earendil-works/pi-coding-agent/package.json');const b=typeof p.bin==='string'?p.bin:(p.bin.pi||Object.values(p.bin)[0]);fs.symlinkSync('/usr/local/lib/node_modules/@earendil-works/pi-coding-agent/'+b,'/usr/local/bin/pi','file')" \
+    && pi --version
+
+# One non-root user for both roles, with subordinate id ranges so rootless
+# podman can map the nested worker containers.
+RUN useradd --uid 10001 --create-home --home-dir /home/steward --shell /usr/sbin/nologin steward \
+    && (grep -q '^steward:' /etc/subuid || echo "steward:100000:65536" >> /etc/subuid) \
+    && (grep -q '^steward:' /etc/subgid || echo "steward:100000:65536" >> /etc/subgid) \
+    && mkdir -p /var/lib/steward /work \
+    && chown -R steward:steward /var/lib/steward /work
+
+WORKDIR /work
+# The daemon locates prompts relative to the repository layout (parents[2] of
+# steward/prompts.py), so steward is installed editable from /opt/steward.
+COPY src/ /opt/steward/src/
+COPY prompts/ /opt/steward/prompts/
+COPY pyproject.toml README.md /opt/steward/
+COPY containers/forwarder.sh /usr/local/bin/steward-forwarder
+RUN chmod 0755 /usr/local/bin/steward-forwarder \
+    && pip install --no-cache-dir -e "/opt/steward[postgres,github-app]" \
+    && python -c "from steward.prompts import TEMPLATE_NAMES, load_template; [load_template(n) for n in TEMPLATE_NAMES]" \
+    && steward --help >/dev/null \
+    && mkdir -p /home/steward/.config/containers \
+    && printf '[engine]\ncgroup_manager = "cgroupfs"\nevent_logger = "journald"\ntmp_dir = "/tmp"\n' \
+       > /home/steward/.config/containers/containers.conf \
+    && chown -R steward:steward /home/steward/.config
+
+# The default entrypoint is the WORKER role: the sandbox launches this image as
+# the nested worker and relies on the forwarder. Deployments override the
+# entrypoint with `steward run --config ...` for the daemon role.
+USER 10001:10001
+ENV HOME=/home/steward \
+    STEWARD_ROLE=worker \
+    XDG_DATA_HOME=/var/lib/steward \
+    PATH=/usr/local/bin:/usr/bin:/bin
+VOLUME ["/var/lib/steward"]
+EXPOSE 18765
+ENTRYPOINT ["/usr/local/bin/steward-forwarder"]
+CMD ["pi", "--help"]
+
+LABEL org.opencontainers.image.title="steward" \
+      org.opencontainers.image.description="Self-hosted repository maintenance agent (daemon + worker image)" \
+      org.opencontainers.image.source="https://github.com/omagents/steward" \
+      org.opencontainers.image.licenses="MIT"
