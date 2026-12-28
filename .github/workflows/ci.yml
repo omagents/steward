@@ -295,13 +295,15 @@ jobs:
         run: python -m pip install -e . "pytest>=8,<9"
       - name: Check the owner configured the E2E repository and token
         id: gate
-        continue-on-error: true
         env:
           TOKEN: ${{ secrets.STEWARD_E2E_GITHUB_TOKEN }}
           REPO: ${{ vars.STEWARD_E2E_GITHUB_REPO }}
-        run: test -n "${TOKEN}" && test -n "${REPO}"
+        # Always exits 0 and reports the result as an output: a failing step
+        # here would show up as a red annotation on an otherwise green job.
+        run: |
+          if [ -n "${TOKEN}" ] && [ -n "${REPO}" ]; then echo "configured=true" >> "$GITHUB_OUTPUT"; else echo "configured=false" >> "$GITHUB_OUTPUT"; fi
       - name: Test
-        if: steps.gate.outcome == 'success'
+        if: steps.gate.outputs.configured == 'true'
         env:
           STEWARD_RUN_PROVIDER_E2E: "1"
           PYTHONPATH: src
@@ -310,7 +312,7 @@ jobs:
           STEWARD_E2E_GITHUB_REPO: ${{ vars.STEWARD_E2E_GITHUB_REPO }}
         run: python -m pytest tests/e2e/test_live_providers.py -q -k github
       - name: Not configured
-        if: steps.gate.outcome != 'success'
+        if: steps.gate.outputs.configured != 'true'
         run: >-
           echo "::warning title=e2e github skipped::Set the repository secret
           STEWARD_E2E_GITHUB_TOKEN (repo-scoped PAT) and the variable
