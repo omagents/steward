@@ -50,7 +50,7 @@ api() {
   python3 -c 'import sys, json; print(json.loads(sys.stdin.read())[sys.argv[1]])' "${key}" <<<"${body}"
 }
 
-WRITER_ID=$(api POST /users id -d "username=${WRITER_USER}" -d "email=writer@steward-e2e.invalid" -d "password=${WRITER_PASS}" -d "force_random_password=false" -d "skip_confirmation=true")
+WRITER_ID=$(api POST /users id -d "name=E2E Writer" -d "username=${WRITER_USER}" -d "email=writer@steward-e2e.invalid" -d "password=${WRITER_PASS}" -d "force_random_password=false" -d "skip_confirmation=true")
 GROUP_ID=$(api POST /groups id -d "name=E2E Group" -d "path=${GROUP_PATH}")
 PROJECT_ID=$(api POST /projects id -d "name=${PROJECT_PATH}" -d "path=${PROJECT_PATH}" -d "namespace_id=${GROUP_ID}" -d "visibility=private" -d "initialize_with_readme=true")
 api POST "/projects/${PROJECT_ID}/members" id -d "user_id=${WRITER_ID}" -d "access_level=30" >/dev/null
