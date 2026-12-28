@@ -216,19 +216,31 @@ def next_gitlab_job_id(url: str, token: str, repo_path: str) -> int:
 
 def wait_gitlab_job(url: str, token: str, repo_path: str, head_sha: str, job_id: int | None = None) -> None:
     encoded = repo_path.replace("/", "%2F")
+    if job_id is None:
+        raise RuntimeError("wait_gitlab_job requires the job id allocated before push")
+    # Backend-agnostic wait on the pre-allocated job id through the Jobs API.
+    # (The local podman topology used to tail the runner container's log, which
+    # does not exist when the runner is a compose service.) The exact job id
+    # keeps previous pipelines from satisfying this wait; the commit id is
+    # checked against the pushed head as a second guard.
+    deadline = time.monotonic() + 600
+    last = ""
     with httpx.Client(base_url=url.rstrip("/") + "/api/v4", headers={"PRIVATE-TOKEN": token}, timeout=60) as client:
-        if job_id is None:
-            raise RuntimeError("wait_gitlab_job requires the job id allocated before push")
-    # A blocking log watch, not a fixed sleep/poll loop. The runner record
-    # includes the exact job id, so previous pipelines cannot satisfy this wait.
-    watched = subprocess.run(
-        ["timeout", "600", "sh", "-c", f"podman logs -f steward-e2e-gitlab-runner 2>&1 | grep -E -m1 'Job succeeded.*job.*={job_id}'"],
-        capture_output=True, text=True, timeout=620,
-    )
-    if watched.returncode not in (0, 124):
-        raise RuntimeError(f"GitLab runner watch failed: {watched.stderr[-500:]}")
-    if "Job succeeded" not in watched.stdout:
-        raise RuntimeError("GitLab job did not succeed within the watch deadline")
+        while time.monotonic() < deadline:
+            response = client.get(f"/projects/{encoded}/jobs/{job_id}")
+            if response.status_code == 200:
+                job = response.json()
+                commit_id = str((job.get("commit") or {}).get("id") or "")
+                status = str(job.get("status") or "")
+                last = f"status={status} commit={commit_id[:12]}"
+                if commit_id and head_sha and commit_id != head_sha:
+                    raise RuntimeError(f"GitLab job {job_id} is for {commit_id}, not {head_sha}")
+                if status == "success":
+                    return
+                if status in {"failed", "canceled", "skipped"}:
+                    raise RuntimeError(f"GitLab job {job_id} ended with {status}: {job.get('web_url')} ({last})")
+            time.sleep(5)
+    raise RuntimeError(f"GitLab job {job_id} did not succeed within the deadline ({last})")
 
 
 def run_gitea() -> dict[str, Any]:
