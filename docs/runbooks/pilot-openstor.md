@@ -48,9 +48,9 @@ repos:
 确认 `egress_proxy.model_upstream_token` 已在 daemon 环境配置，且 `steward doctor` 能通过 `check-runs` 读取校验、default workflow permissions 校验、`pi --help` 启动参数校验并启动临时代理完成 Pi RPC 冒烟检查（无需在宿主机登录 Pi），然后：
 
 ```bash
-steward validate-config --config ~/.config/steward/config.yaml
-steward db migrate --config ~/.config/steward/config.yaml
-steward doctor --config ~/.config/steward/config.yaml
+steward validate-config --config /etc/steward/steward.yaml
+steward db migrate --config /etc/steward/steward.yaml
+steward doctor --config /etc/steward/steward.yaml
 ```
 
 ### 2.3 Labels、分支与 Tag 保护

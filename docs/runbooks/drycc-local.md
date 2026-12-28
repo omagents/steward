@@ -62,7 +62,7 @@ repos:
     allowed_authors: [duanhongyi]
 ```
 
-**凭据重要说明（尤其是私有仓库）**：按 GitHub 官方 REST API 文档，用户级 fine-grained PAT 无法在私有仓库读取 Checks API（`GET /commits/{ref}/check-runs` 会返回 403）。因此接入 `drycc/dashboard`、`drycc/devops` 等私有仓库时，必须使用 **`auth_type: github_app`**（推荐；安装 `pip install -e ".[github-app]"` 提供 `PyJWT[crypto]`，具备 `checks: read`、`statuses: read`、`actions: read`、`contents/pull_requests/issues: write`，无 `workflow` 写权限；API 与 Git HTTPS `askpass` 均会自动提前续期并脱敏动态签发的 `ghs_...` token）或专用 bot 账号的 classic PAT（`repo` scope，无 `workflow`，仅授予白名单仓库权限），并通过 `steward doctor` 对每个仓库实测 `check-runs` 返回 200。
+**凭据重要说明（尤其是私有仓库）**：按 GitHub 官方 REST API 文档，用户级 fine-grained PAT 无法在私有仓库读取 Checks API（`GET /commits/{ref}/check-runs` 会返回 403）。因此接入 `drycc/dashboard`、`drycc/devops` 等私有仓库时，必须使用 **`auth_type: github_app`**（推荐；交付镜像已内置 `PyJWT[crypto]`，具备 `checks: read`、`statuses: read`、`actions: read`、`contents/pull_requests/issues: write`，无 `workflow` 写权限；API 与 Git HTTPS `askpass` 均会自动提前续期并脱敏动态签发的 `ghs_...` token）或专用 bot 账号的 classic PAT（`repo` scope，无 `workflow`，仅授予白名单仓库权限），并通过 `steward doctor` 对每个仓库实测 `check-runs` 返回 200。
 
 ## 4. 推荐接入顺序
 

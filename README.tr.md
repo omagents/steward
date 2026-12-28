@@ -26,6 +26,56 @@ Steward, kendi kendine barındırılan çoklu depo bakım ajanıdır. Tek bir ma
 - drycc ön koşulları ve yerel dağıtım: `docs/runbooks/drycc-local.md`
 - Retro / kendini geliştirme: `docs/runbooks/retro-and-evolution.md`
 
+## Dağıtım
+
+Steward, güvenilir daemon (Python 3.12 + steward + rootless Podman + Git, uid 10001) ve güvenilmeyen worker (Node + Pi + Git + `socat` + egress forwarder; imajın varsayılan entrypoint'i) rollerini birlikte üstlenen **tek bir konteyner imajı** `ghcr.io/omagents/steward` olarak dağıtılır. Daemon kendi konteynerinde çalışır ve worker'ları **daemon konteyneri içinde iç içe rootless Podman** ile başlatır (tasarım belirtimi seçenek B). Dağıtım yalnızca Helm chart veya docker compose ile yapılır; systemd unit yoktur ve `pip install` bir geliştirici iş akışıdır, dağıtım yöntemi değildir.
+
+**İmaj etiketleri:** `main` dalına her push `ghcr.io/omagents/steward:canary` imajını yayımlar. Bir sürüm (git etiketi `v*`) `ghcr.io/omagents/steward:<version>` ve `:latest` imajlarını ve `ghcr.io/omagents/charts/steward:<version>` chart'ını yayımlar. Chart yalnızca sürümde oluşturulur. Üretimde `agent.image` (worker imajı; daemon ile aynı artefakt) digest ile sabitlenir: `ghcr.io/omagents/steward@sha256:...`.
+
+### Helm chart
+
+```bash
+helm upgrade --install steward oci://ghcr.io/omagents/charts/steward --version <v> -f values.yaml
+kubectl logs -f deploy/steward
+```
+
+Asgari `values.yaml` (varsayılanlar `charts/steward/values.yaml` içinde):
+
+```yaml
+image:
+  repository: ghcr.io/omagents/steward
+  tag: <v>                       # release version; :canary tracks main
+config: |                        # rendered verbatim into a ConfigMap at /etc/steward/steward.yaml
+  version: 1
+  server:
+    state_dir: /var/lib/steward/state
+  storage:
+    backend: sqlite
+    sqlite_path: /var/lib/steward/state/state.db
+  providers: []
+  agent:
+    sandbox: podman
+    image: ghcr.io/omagents/steward@sha256:<digest>   # same image as the daemon; pinned by digest
+  repos: []
+secrets:                         # referenced from config as env:NAME (or use existingSecret)
+  STEWARD_MODEL_API_KEY: ...
+persistence:
+  enabled: true
+  size: 10Gi
+```
+
+### docker compose
+
+```bash
+docker compose -f deploy/compose/docker-compose.yaml up -d
+```
+
+Compose dosyası `./steward.yaml` dosyasını `/etc/steward/steward.yaml` olarak salt okunur bağlar, secret'ları `.env` dosyasından okur (`env:NAME` referansları için) ve durumu `steward-data` biriminde `/var/lib/steward` altında tutar. Üretimde imajı digest ile sabitleyin.
+
+### Güvenlik bağlamı (seçenek B)
+
+İç içe rootless Podman, daemon konteynerinin `runAsNonRoot` (uid/gid 10001), `allowPrivilegeEscalation: true` (setuid `newuidmap` iç içe kullanıcı ad alanını eşlemek için yükselmelidir), `seccompProfile: Unconfined` ve `capabilities.add: [SYS_ADMIN]` ile çalıştırılmasını gerektirir; docker compose ayrıca fuse-overlayfs depolaması için `/dev/fuse` bağlar. Chart ve compose dosyası tam olarak bu bağlamı ister. Worker konteynerleri bunların hiçbirini miras almaz: `--network=none` ile çalışır, SCM token'ı veya daemon sırrı taşımaz ve ayrı bir kullanıcı ad alanı kullanır. Daemon, worker imajını ilk kullanımda iç içe depolamasına çekmek için kayıt defterine (registry) ağ erişimine ihtiyaç duyar (veya önceden doldurulmuş bir `/var/lib/steward` birimi gereklidir).
+
 ## En küçük yapılandırma örneği
 
 ```yaml
@@ -58,7 +108,7 @@ providers:
 agent:
   runtime: pi-rpc
   sandbox: podman        # tüm draft-pr yazmaları sandbox gerektirir; process yalnızca observe/test içindir
-  image: <pinned-image-digest>
+  image: ghcr.io/omagents/steward@sha256:<digest>  # the delivery image itself (daemon + worker roles); pin the digest
   provider: openai
   api_protocol: openai-responses  # veya openai-completions / anthropic-messages
   model: gpt-5.4

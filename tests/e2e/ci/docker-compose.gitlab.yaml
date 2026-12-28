@@ -23,6 +23,9 @@ services:
         external_url 'http://127.0.0.1:18080'
         nginx['listen_port'] = 80
         gitlab_rails['gitlab_shell_ssh_port'] = 2222
+        # Readiness/health endpoints are IP-restricted (default 127.0.0.0/8);
+        # from the job VM the request arrives via the docker bridge network.
+        gitlab_rails['monitoring_whitelist'] = ['127.0.0.0/8', '172.16.0.0/12']
         prometheus['enable'] = false
     ports:
       - "127.0.0.1:18080:80"

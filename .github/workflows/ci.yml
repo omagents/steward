@@ -165,7 +165,11 @@ jobs:
       - name: Install the chart
         run: helm upgrade --install steward charts/steward -f tests/e2e/ci/kind-values.yaml --wait --timeout 5m
       - name: Option B spike - nested rootless podman inside the daemon pod
-        run: kubectl exec deploy/steward -- podman run --rm --network=none ghcr.io/omagents/steward:canary pi --version
+        # Mechanics only: a public image proves the nested rootless runtime, its
+        # user namespace, and network isolation work under the chart's securityContext.
+        run: kubectl exec deploy/steward -- podman run --rm --network=none docker.io/library/alpine:3.20 sh -c 'test "$(id -u)" = 0 && echo NESTED_ROOTLESS_OK'
+      - name: Pull the canary into the nested storage (requires a public package)
+        run: kubectl exec deploy/steward -- podman pull ghcr.io/omagents/steward:canary
       - name: Doctor (proxy + Pi RPC smoke through the nested worker)
         run: kubectl exec deploy/steward -- steward doctor --config /etc/steward/steward.yaml
       - name: Diagnostics on failure

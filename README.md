@@ -26,6 +26,56 @@ Steward is a self-hosted multi-repository maintenance agent. Deploy it on one ma
 - drycc prerequisites and local deployment: `docs/runbooks/drycc-local.md`
 - Retro / self-improvement: `docs/runbooks/retro-and-evolution.md`
 
+## Deployment
+
+Steward is distributed as **one container image**, `ghcr.io/omagents/steward`, that serves both roles: the trusted daemon (Python 3.12 + steward + rootless Podman + Git, uid 10001) and the untrusted worker (Node + Pi + Git + `socat` + the egress forwarder, which is the image's default entrypoint). The daemon runs inside its own container and launches workers with **nested rootless Podman inside the daemon container** (design spec option B). It is deployed only through the Helm chart or docker compose; there is no systemd unit, and `pip install` is a developer workflow, not a deployment.
+
+**Image tags:** every push to `main` publishes `ghcr.io/omagents/steward:canary`; a release (git tag `v*`) publishes `ghcr.io/omagents/steward:<version>` and `:latest` plus the chart `ghcr.io/omagents/charts/steward:<version>`. The chart is built only on release. Production pins `agent.image` (the worker image — the same artifact) by digest: `ghcr.io/omagents/steward@sha256:...`.
+
+### Helm chart
+
+```bash
+helm upgrade --install steward oci://ghcr.io/omagents/charts/steward --version <v> -f values.yaml
+kubectl logs -f deploy/steward
+```
+
+Minimal `values.yaml` (defaults in `charts/steward/values.yaml`):
+
+```yaml
+image:
+  repository: ghcr.io/omagents/steward
+  tag: <v>                       # release version; :canary tracks main
+config: |                        # rendered verbatim into a ConfigMap at /etc/steward/steward.yaml
+  version: 1
+  server:
+    state_dir: /var/lib/steward/state
+  storage:
+    backend: sqlite
+    sqlite_path: /var/lib/steward/state/state.db
+  providers: []
+  agent:
+    sandbox: podman
+    image: ghcr.io/omagents/steward@sha256:<digest>   # same image as the daemon; pinned by digest
+  repos: []
+secrets:                         # referenced from config as env:NAME (or use existingSecret)
+  STEWARD_MODEL_API_KEY: ...
+persistence:
+  enabled: true
+  size: 10Gi
+```
+
+### docker compose
+
+```bash
+docker compose -f deploy/compose/docker-compose.yaml up -d
+```
+
+The compose file mounts `./steward.yaml` read-only at `/etc/steward/steward.yaml`, reads secrets from `.env` (for `env:NAME` references), and keeps state in the `steward-data` volume at `/var/lib/steward`. Pin the image digest in production.
+
+### Security context (option B)
+
+Nested rootless Podman needs the daemon container to run with `runAsNonRoot` (uid/gid 10001), `allowPrivilegeEscalation: true` (the setuid `newuidmap` must elevate to map the nested user namespace), `seccompProfile: Unconfined`, and `capabilities.add: [SYS_ADMIN]`; docker compose additionally mounts `/dev/fuse` for fuse-overlayfs storage. The chart and compose file request exactly this context. Worker containers inherit none of it: they run `--network=none` with no SCM token, no daemon secrets, and a separate user namespace. The daemon needs registry egress to pull the worker image into its nested storage on first use (or a pre-seeded `/var/lib/steward` volume).
+
 ## Minimal configuration example
 
 ```yaml
@@ -58,7 +108,7 @@ providers:
 agent:
   runtime: pi-rpc
   sandbox: podman        # all draft-pr writes must be sandboxed; process is for observe/tests only
-  image: <pinned-image-digest>
+  image: ghcr.io/omagents/steward@sha256:<digest>  # the delivery image itself (daemon + worker roles); pin the digest
   provider: openai
   api_protocol: openai-responses  # or openai-completions / anthropic-messages
   model: gpt-5.4

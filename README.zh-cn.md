@@ -26,6 +26,56 @@ Steward 是自托管的多仓库维护 Agent：在一台机器上部署，配置
 - drycc 前置条件与本地部署：`docs/runbooks/drycc-local.md`
 - Retro / 自改进：`docs/runbooks/retro-and-evolution.md`
 
+## 部署
+
+Steward 以**单一容器镜像** `ghcr.io/omagents/steward` 交付，同时承担两种角色：可信的 daemon（Python 3.12 + steward + rootless Podman + Git，uid 10001）和不可信的 worker（Node + Pi + Git + `socat` + 出口 forwarder，即镜像的默认 entrypoint）。daemon 运行在自己的容器内，并通过**在 daemon 容器内嵌套 rootless Podman** 启动 worker（设计规格选项 B）。部署方式只有 Helm chart 或 docker compose；没有 systemd unit，`pip install` 只是开发者工作流，不是部署方式。
+
+**镜像标签：** 每次推送到 `main` 都会发布 `ghcr.io/omagents/steward:canary`；发布（git tag `v*`）会发布 `ghcr.io/omagents/steward:<version>` 和 `:latest`，以及 chart `ghcr.io/omagents/charts/steward:<version>`。chart 仅在发布时构建。生产环境将 `agent.image`（worker 镜像，与 daemon 是同一制品）按 digest 固定：`ghcr.io/omagents/steward@sha256:...`。
+
+### Helm chart
+
+```bash
+helm upgrade --install steward oci://ghcr.io/omagents/charts/steward --version <v> -f values.yaml
+kubectl logs -f deploy/steward
+```
+
+最简 `values.yaml`（默认值见 `charts/steward/values.yaml`）：
+
+```yaml
+image:
+  repository: ghcr.io/omagents/steward
+  tag: <v>                       # release version; :canary tracks main
+config: |                        # rendered verbatim into a ConfigMap at /etc/steward/steward.yaml
+  version: 1
+  server:
+    state_dir: /var/lib/steward/state
+  storage:
+    backend: sqlite
+    sqlite_path: /var/lib/steward/state/state.db
+  providers: []
+  agent:
+    sandbox: podman
+    image: ghcr.io/omagents/steward@sha256:<digest>   # same image as the daemon; pinned by digest
+  repos: []
+secrets:                         # referenced from config as env:NAME (or use existingSecret)
+  STEWARD_MODEL_API_KEY: ...
+persistence:
+  enabled: true
+  size: 10Gi
+```
+
+### docker compose
+
+```bash
+docker compose -f deploy/compose/docker-compose.yaml up -d
+```
+
+compose 文件把 `./steward.yaml` 只读挂载到 `/etc/steward/steward.yaml`，从 `.env` 读取 secret（供 `env:NAME` 引用），状态保存在 `steward-data` 卷的 `/var/lib/steward`。生产环境请按 digest 固定镜像。
+
+### 安全上下文（选项 B）
+
+嵌套 rootless Podman 要求 daemon 容器以 `runAsNonRoot`（uid/gid 10001）、`allowPrivilegeEscalation: true`（setuid `newuidmap` 必须提权才能映射嵌套的用户命名空间）、`seccompProfile: Unconfined`、`capabilities.add: [SYS_ADMIN]` 运行；docker compose 还需挂载 `/dev/fuse` 以使用 fuse-overlayfs 存储。chart 与 compose 文件请求的正是这一上下文。worker 容器不继承其中任何一项：它们以 `--network=none` 运行，没有 SCM token、没有 daemon secret，并使用独立的用户命名空间。daemon 需要能访问镜像仓库，才能在首次使用时把 worker 镜像拉入嵌套存储（或者预先填充 `/var/lib/steward` 卷）。
+
 ## 最简配置示例
 
 ```yaml
@@ -58,7 +108,7 @@ providers:
 agent:
   runtime: pi-rpc
   sandbox: podman        # 所有 draft-pr 写操作必须沙箱；process 仅 observe/测试
-  image: <pinned-image-digest>
+  image: ghcr.io/omagents/steward@sha256:<digest>  # the delivery image itself (daemon + worker roles); pin the digest
   provider: openai
   api_protocol: openai-responses  # 或 openai-completions / anthropic-messages
   model: gpt-5.4

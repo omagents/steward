@@ -26,6 +26,56 @@ Steward는 자체 호스팅 멀티 리포지토리 유지보수 에이전트입�
 - drycc 전제 조건과 로컬 배포: `docs/runbooks/drycc-local.md`
 - Retro / 자체 개선: `docs/runbooks/retro-and-evolution.md`
 
+## 배포
+
+Steward는 **하나의 컨테이너 이미지** `ghcr.io/omagents/steward`로 배포되며, 신뢰할 수 있는 daemon(Python 3.12 + steward + rootless Podman + Git, uid 10001)과 신뢰할 수 없는 worker(Node + Pi + Git + `socat` + egress forwarder, 이미지의 기본 entrypoint) 역할을 모두 담당합니다. daemon은 자체 컨테이너 안에서 실행되고, **daemon 컨테이너 안에 중첩된 rootless Podman**으로 worker를 시작합니다(설계 사양 옵션 B). 배포 방법은 Helm chart 또는 docker compose뿐이며, systemd unit은 없고 `pip install`은 개발자 워크플로일 뿐 배포 방법이 아닙니다.
+
+**이미지 태그:** `main`에 push할 때마다 `ghcr.io/omagents/steward:canary`가 공개됩니다. 릴리스(git tag `v*`)에서는 `ghcr.io/omagents/steward:<version>`과 `:latest`, 그리고 chart `ghcr.io/omagents/charts/steward:<version>`이 공개됩니다. chart는 릴리스 시에만 빌드됩니다. 프로덕션에서는 `agent.image`(worker 이미지, daemon과 동일한 아티팩트)를 digest로 고정합니다: `ghcr.io/omagents/steward@sha256:...`.
+
+### Helm chart
+
+```bash
+helm upgrade --install steward oci://ghcr.io/omagents/charts/steward --version <v> -f values.yaml
+kubectl logs -f deploy/steward
+```
+
+최소 `values.yaml`(기본값은 `charts/steward/values.yaml`):
+
+```yaml
+image:
+  repository: ghcr.io/omagents/steward
+  tag: <v>                       # release version; :canary tracks main
+config: |                        # rendered verbatim into a ConfigMap at /etc/steward/steward.yaml
+  version: 1
+  server:
+    state_dir: /var/lib/steward/state
+  storage:
+    backend: sqlite
+    sqlite_path: /var/lib/steward/state/state.db
+  providers: []
+  agent:
+    sandbox: podman
+    image: ghcr.io/omagents/steward@sha256:<digest>   # same image as the daemon; pinned by digest
+  repos: []
+secrets:                         # referenced from config as env:NAME (or use existingSecret)
+  STEWARD_MODEL_API_KEY: ...
+persistence:
+  enabled: true
+  size: 10Gi
+```
+
+### docker compose
+
+```bash
+docker compose -f deploy/compose/docker-compose.yaml up -d
+```
+
+compose 파일은 `./steward.yaml`을 `/etc/steward/steward.yaml`에 읽기 전용으로 마운트하고, `.env`에서 secret을 읽어(`env:NAME` 참조용) 상태를 `steward-data` 볼륨의 `/var/lib/steward`에 저장합니다. 프로덕션에서는 이미지를 digest로 고정하세요.
+
+### 보안 컨텍스트(옵션 B)
+
+중첩 rootless Podman은 daemon 컨테이너가 `runAsNonRoot`(uid/gid 10001), `allowPrivilegeEscalation: true`(setuid `newuidmap`이 중첩된 사용자 네임스페이스를 매핑하기 위해 권한 상승해야 함), `seccompProfile: Unconfined`, `capabilities.add: [SYS_ADMIN]`로 실행되어야 합니다. docker compose는 추가로 fuse-overlayfs 저장소를 위해 `/dev/fuse`를 마운트합니다. chart와 compose 파일이 요청하는 것이 바로 이 컨텍스트입니다. worker 컨테이너는 이 중 어느 것도 상속하지 않습니다. `--network=none`으로 실행되고 SCM token이나 daemon 비밀 정보 없이 별도의 사용자 네임스페이스를 사용합니다. daemon은 처음 사용할 때 worker 이미지를 중첩 저장소로 pull해야 하므로 레지스트리에 대한 네트워크 접근이 필요합니다(또는 `/var/lib/steward` 볼륨을 미리 채워 둡니다).
+
 ## 최소 구성 예시
 
 ```yaml
@@ -58,7 +108,7 @@ providers:
 agent:
   runtime: pi-rpc
   sandbox: podman        # 모든 draft-pr 쓰기는 샌드박스가 필수. process는 observe/테스트 전용
-  image: <pinned-image-digest>
+  image: ghcr.io/omagents/steward@sha256:<digest>  # the delivery image itself (daemon + worker roles); pin the digest
   provider: openai
   api_protocol: openai-responses  # 또는 openai-completions / anthropic-messages
   model: gpt-5.4

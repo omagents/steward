@@ -69,8 +69,8 @@ done
 校验：
 
 ```bash
-steward validate-config --config ~/.config/steward/config.yaml
-steward doctor --config ~/.config/steward/config.yaml
+steward validate-config --config /etc/steward/steward.yaml
+steward doctor --config /etc/steward/steward.yaml
 ```
 
 ## 5. 分支、Tag 保护与 CI 权限
