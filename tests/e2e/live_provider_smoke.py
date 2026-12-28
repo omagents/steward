@@ -301,22 +301,26 @@ def wait_gitlab_head_pipeline(url: str, token: str, repo_path: str, number: int,
 
 def wait_gitlab_diff(url: str, token: str, repo_path: str, number: int) -> None:
     encoded = repo_path.replace("/", "%2F")
-    with tempfile.TemporaryDirectory(prefix="steward-e2e-curl-") as tmp:
-        config = Path(tmp) / "curl.conf"
-        config.write_text(f'header = "PRIVATE-TOKEN: {token}"\n', encoding="utf-8")
-        config.chmod(0o600)
-        result = subprocess.run(
-            [
-                "curl", "-fsS", "--config", str(config),
-                "--retry", "20", "--retry-delay", "1", "--retry-all-errors",
-                "--connect-timeout", "5", "--max-time", "60",
-                "-o", "/dev/null",
-                f"{url.rstrip('/')}/api/v4/projects/{encoded}/merge_requests/{number}/diffs",
-            ],
-            capture_output=True, text=True, timeout=90,
-        )
-        if result.returncode:
-            raise RuntimeError(f"GitLab MR diff did not become ready: {result.stderr[-500:]}")
+    # Diffs are generated asynchronously: the endpoint may answer 500 while
+    # generating and 200 with an empty list before any diff exists, so wait for
+    # a non-empty list, not just a non-error status.
+    deadline = time.monotonic() + 180
+    last = ""
+    with httpx.Client(base_url=url.rstrip("/") + "/api/v4", headers={"PRIVATE-TOKEN": token}, timeout=60) as client:
+        while time.monotonic() < deadline:
+            response = client.get(f"/projects/{encoded}/merge_requests/{number}/diffs", params={"per_page": 20})
+            if response.status_code == 200:
+                try:
+                    count = len(response.json())
+                except ValueError:
+                    count = 0
+                last = f"HTTP 200, {count} diffs"
+                if count > 0:
+                    return
+            else:
+                last = f"HTTP {response.status_code}"
+            time.sleep(3)
+    raise RuntimeError(f"GitLab MR {number} diff did not become available within the deadline ({last})")
 
 
 def run_gitlab() -> dict[str, Any]:
