@@ -43,9 +43,11 @@ services:
       gitlab:
         condition: service_healthy
     # The stock runner image lacks git, which the shell executor needs to clone.
-    command: >-
-      sh -c "apk add --no-cache git >/dev/null &&
-      exec gitlab-runner run --user gitlab-runner --config /etc/gitlab-runner/config.toml"
+    # Override the entrypoint too: the image's own entrypoint treats any
+    # argument as a gitlab-runner subcommand ("Command sh not found").
+    entrypoint: ["sh", "-c"]
+    command:
+      - apk add --no-cache git >/dev/null && exec gitlab-runner run --user gitlab-runner --config /etc/gitlab-runner/config.toml
     volumes:
       # Written by provision-gitlab.sh before this service starts.
       - ${RUNNER_CONFIG_DIR:?required}:/etc/gitlab-runner:ro
