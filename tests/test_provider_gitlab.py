@@ -489,6 +489,7 @@ def test_diffs_pagination_overflow_and_truncation():
     router.add("GET", "/projects/o/r/merge_requests/1", _mr_payload(changes_count=2))
 
     def diffs(req: httpx.Request) -> httpx.Response:
+        assert req.url.params.get("per_page") == "20"
         if req.url.params.get("page") == "2":
             return httpx.Response(200, json=[{"old_path": "b.go", "new_path": "b.go", "diff": "@@ b @@\n+x"}])
         return httpx.Response(200, json=[{"old_path": "a.go", "new_path": "a.go", "diff": "@@ a @@\n+y"}])

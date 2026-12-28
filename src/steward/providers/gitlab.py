@@ -565,7 +565,7 @@ class GitLabProvider(SCMProvider):
         return None
 
     def get_change_request_files(self, repo: RepoRef, number: int) -> list[ChangedFile]:
-        entries = self._paginate(self._p(repo, f"/merge_requests/{number}/diffs"))
+        entries = self._paginate(self._p(repo, f"/merge_requests/{number}/diffs"), per_page=20)
         files: list[ChangedFile] = []
         for entry in entries:
             if not isinstance(entry, dict):
@@ -584,7 +584,7 @@ class GitLabProvider(SCMProvider):
 
     def get_change_request_diff(self, repo: RepoRef, number: int, *, max_bytes: int = 60000) -> DiffResult:
         mr = self._request("GET", self._p(repo, f"/merge_requests/{number}")).json()
-        entries = self._paginate(self._p(repo, f"/merge_requests/{number}/diffs"))
+        entries = self._paginate(self._p(repo, f"/merge_requests/{number}/diffs"), per_page=20)
         for entry in entries:
             if not isinstance(entry, dict):
                 continue

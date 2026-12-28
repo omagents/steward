@@ -93,7 +93,7 @@ def test_list_open_issues_excludes_pull_requests_and_paginates():
             200,
             json=[
                 {"number": 1, "title": "pr", "body": "", "state": "open", "pull_request": {}, "user": {"login": "a"}},
-                {"number": 2, "title": "issue", "body": "b", "state": "open", "labels": [{"name": "steward:ready"}], "user": {"login": "a"}, "updated_at": "2026-01-01T00:00:00Z", "html_url": "https://github.com/o/r/issues/2"},
+                {"number": 2, "title": "issue", "body": "b", "state": "open", "pull_request": None, "labels": [{"name": "steward:ready"}], "user": {"login": "a"}, "updated_at": "2026-01-01T00:00:00Z", "html_url": "https://github.com/o/r/issues/2"},
             ],
             headers={"Link": '<https://api.github.com/repos/o/r/issues?page=2&per_page=100>; rel="next"'},
         )

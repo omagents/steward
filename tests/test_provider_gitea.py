@@ -78,11 +78,14 @@ def test_list_open_issues_excludes_pulls_and_paginates():
         assert request.url.params.get("type") == "issues"
         if request.url.params.get("page") == "2":
             return httpx.Response(200, json=[{"number": 3, "title": "third", "body": "", "state": "open", "user": {"login": "b"}}])
-        return httpx.Response(200, json=[{"number": 1, "title": "pr", "body": "", "state": "open", "pull_request": {}, "user": {"login": "a"}}])
+        return httpx.Response(200, json=[
+            {"number": 1, "title": "pr", "body": "", "state": "open", "pull_request": {}, "user": {"login": "a"}},
+            {"number": 2, "title": "real issue", "body": "", "state": "open", "pull_request": None, "user": {"login": "a"}},
+        ])
 
     router.add("GET", "/repos/o/r/issues", issues)
     issues_list = make_provider(router).list_open_issues(repo_ref())
-    assert [i.number for i in issues_list] == [3]
+    assert [i.number for i in issues_list] == [2, 3]
 
 
 def test_get_issue_label_event_fully_paginates_and_uses_add_body():

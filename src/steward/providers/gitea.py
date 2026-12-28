@@ -229,7 +229,7 @@ class GiteaProvider(SCMProvider):
         for item in raw:
             if not isinstance(item, dict):
                 continue
-            if "pull_request" in item:
+            if item.get("pull_request") is not None:
                 continue
             issues.append(self._issue_from_json(item))
         return issues
