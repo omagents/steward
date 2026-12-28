@@ -282,6 +282,23 @@ def run_gitea() -> dict[str, Any]:
     return {"provider": "gitea", "issue": issues[0].number, "cr": cr.number, "checks": checks.overall_bucket}
 
 
+def wait_gitlab_head_pipeline(url: str, token: str, repo_path: str, number: int, head_sha: str) -> None:
+    encoded = repo_path.replace("/", "%2F")
+    deadline = time.monotonic() + 180
+    last = ""
+    with httpx.Client(base_url=url.rstrip("/") + "/api/v4", headers={"PRIVATE-TOKEN": token}, timeout=60) as client:
+        while time.monotonic() < deadline:
+            response = client.get(f"/projects/{encoded}/merge_requests/{number}")
+            if response.status_code == 200:
+                pipeline = (response.json().get("head_pipeline") or {})
+                status = str(pipeline.get("status") or "")
+                last = f"head_pipeline status={status} sha={str(pipeline.get('sha') or '')[:12]}"
+                if str(pipeline.get("sha") or "") == head_sha and status in {"success", "failed", "canceled", "skipped"}:
+                    return
+            time.sleep(5)
+    raise RuntimeError(f"GitLab MR {number} head pipeline did not settle within the deadline ({last})")
+
+
 def wait_gitlab_diff(url: str, token: str, repo_path: str, number: int) -> None:
     encoded = repo_path.replace("/", "%2F")
     with tempfile.TemporaryDirectory(prefix="steward-e2e-curl-") as tmp:
@@ -326,6 +343,9 @@ def run_gitlab() -> dict[str, Any]:
     assert cr.draft and not cr.is_fork
     wait_gitlab_diff(url, token, repo_path, cr.number)
     assert provider.get_change_request_diff(ref, cr.number).text
+    # GitLab attaches the branch pipeline to the MR's head_pipeline asynchronously;
+    # list_checks reports 'missing-head-pipeline' until it appears.
+    wait_gitlab_head_pipeline(url, token, repo_path, cr.number, cr.head_sha)
     checks = provider.list_checks(ref, cr.head_sha, change_request_number=cr.number, required_checks=["test"])
     assert checks.complete and checks.overall_bucket == "pass", checks
     provider.submit_change_request_review(ref, cr.number, body=f"E2E\n<!-- steward:review head={cr.head_sha} -->", expected_head_sha=cr.head_sha, comments=[ReviewComment("e2e.txt", 1, "ok")])
