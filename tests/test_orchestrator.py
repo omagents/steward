@@ -882,7 +882,7 @@ _GO_SPLIT = (
 )
 
 
-def _dep_daemon(tmp_path: Path, *, worker_text: str, files: list[str], go_mod: str, outcome=PublishOutcome.done):
+def _dep_daemon(tmp_path: Path, *, worker_text: str, files: list[str], go_mod: str, outcome=PublishOutcome.done, store=None):
     config = make_config(tmp_path, mode="draft-pr", sandbox="process")
     repo = replace(
         config.repos[0],
@@ -894,7 +894,8 @@ def _dep_daemon(tmp_path: Path, *, worker_text: str, files: list[str], go_mod: s
         ),
     )
     config = replace(config, repos=(repo,))
-    store = setup_store(config)
+    if store is None:
+        store = setup_store(config)
     provider = FakeProvider()
     provider.crs[7] = ChangeRequest(7, "bump", "", "open", False, "dependabot/k8s", "main", "h7", is_fork=False, author="dependabot[bot]")
     provider.branch_heads["main"] = "base7"
@@ -995,3 +996,51 @@ def test_dep_review_needs_human_never_schedules_label_notification(tmp_path: Pat
         assert not [c for c in publisher.calls if c[0] in {"mark_needs_human", "cleanup_terminal"}]
     finally:
         daemon.close()
+
+
+@pytest.mark.skipif(not os.environ.get("STEWARD_TEST_POSTGRES_DSN"), reason="STEWARD_TEST_POSTGRES_DSN not set")
+def test_dep_review_full_daemon_flow_on_postgres(tmp_path: Path):
+    """The deployment backend: scan -> claim -> checks -> worker -> finalize -> done."""
+    from steward.store import PostgresStore
+
+    store = PostgresStore(os.environ["STEWARD_TEST_POSTGRES_DSN"])
+    store.migrate()
+    # Independent of whatever earlier runs left behind: a needs_human row for
+    # this CR would (correctly) suppress the scan and make the test meaningless.
+    with store._read() as conn:
+        tables = [
+            r[0]
+            for r in conn.exec_driver_sql(
+                "SELECT tablename FROM pg_tables WHERE schemaname = 'public' AND tablename <> 'schema_migrations'"
+            ).fetchall()
+        ]
+    if tables:
+        with store.write_tx() as conn:
+            conn.exec_driver_sql("TRUNCATE " + ", ".join(f'"{t}"' for t in tables) + " RESTART IDENTITY CASCADE")
+    try:
+        daemon, store, provider, worker, publisher = _dep_daemon(
+            tmp_path,
+            worker_text='{"verdict":"compatible","summary":"aligned set","findings":[]}',
+            files=["go.mod", "go.sum"],
+            go_mod=_GO_ALIGNED,
+            store=store,
+        )
+        try:
+            summary = daemon.run_once()
+            assert (summary.claimed, summary.completed) == (1, 1), summary.to_dict()
+            assert len(worker.calls) == 1
+            finalize = [c for c in publisher.calls if c[0] == "finalize_dep_review"]
+            assert finalize and finalize[0][2]["verdict"] == "compatible"
+            tickets = store.list_tickets(kind="dep-review")
+            assert len(tickets) == 1 and tickets[0].status == "done"
+            assert tickets[0].payload["classification"] == "dependency"
+            assert tickets[0].payload["check_results"][0]["status"] == "pass"
+            assert tickets[0].notification_pending is False
+            # A second poll neither duplicates the work key nor reruns the worker.
+            daemon.run_once()
+            assert len(store.list_tickets(kind="dep-review")) == 1
+            assert len(worker.calls) == 1
+        finally:
+            daemon.close()
+    finally:
+        store.close()
