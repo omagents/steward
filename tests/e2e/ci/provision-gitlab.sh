@@ -41,12 +41,21 @@ auth=(-H "PRIVATE-TOKEN: ${ROOT_TOKEN}")
 # answer prints the status and body before failing.
 api() {
   local method="$1" path="$2" key="$3"; shift 3
-  local out
+  local out status body attempt
   echo "==> ${method} ${path}" >&2
-  out=$(curl -sS -w '\n%{http_code}' "${auth[@]}" -X "${method}" "${URL}/api/v4${path}" "$@")
-  local status="${out##*$'\n'}"
-  local body="${out%$'\n'*}"
-  case "${status}" in 2*) ;; *) echo "HTTP ${status} for ${method} ${path}: $(head -c 400 <<<"${body}")" >&2; exit 1 ;; esac
+  # GitLab answers 502/503/504 for a few minutes after boot while Rails warms
+  # up; retry those, but fail immediately on real 4xx errors.
+  for attempt in 1 2 3 4 5 6 7 8; do
+    out=$(curl -sS -w '\n%{http_code}' "${auth[@]}" -X "${method}" "${URL}/api/v4${path}" "$@")
+    status="${out##*$'\n'}"
+    body="${out%$'\n'*}"
+    case "${status}" in
+      2*) break ;;
+      502|503|504) echo "HTTP ${status} for ${method} ${path} (attempt ${attempt}); retrying" >&2; sleep 5 ;;
+      *) echo "HTTP ${status} for ${method} ${path}: $(head -c 400 <<<"${body}")" >&2; exit 1 ;;
+    esac
+  done
+  case "${status}" in 2*) ;; *) echo "HTTP ${status} for ${method} ${path} after retries: $(head -c 400 <<<"${body}")" >&2; exit 1 ;; esac
   python3 -c 'import sys, json; print(json.loads(sys.stdin.read())[sys.argv[1]])' "${key}" <<<"${body}"
 }
 
