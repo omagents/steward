@@ -12,7 +12,7 @@ GITLAB_CONTAINER="${GITLAB_CONTAINER:-steward-e2e-gitlab}"
 RUNNER_CONFIG_DIR="${RUNNER_CONFIG_DIR:?required}"
 ROOT_TOKEN="${ROOT_TOKEN:-$(openssl rand -hex 20)}"
 WRITER_USER="e2e-writer"
-WRITER_PASS="steward-e2e-writer-pw"
+WRITER_PASS="Wq3!kT8zLp5^Rm9x"
 GROUP_PATH="e2e-group"
 PROJECT_PATH="steward-e2e"
 
