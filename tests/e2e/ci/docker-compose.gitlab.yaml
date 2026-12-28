@@ -35,7 +35,6 @@ services:
         registry['enable'] = false
         gitlab_kas['enable'] = false
         gitlab_pages['enable'] = false
-        gitlab_runner['enable'] = false
         prometheus['enable'] = false
         alertmanager['enable'] = false
         node_exporter['enable'] = false
