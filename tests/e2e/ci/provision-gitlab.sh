@@ -37,19 +37,24 @@ docker exec "${GITLAB_CONTAINER}" gitlab-rails runner \
   "t = User.find_by(username: 'root').personal_access_tokens.create(scopes: ['api'], name: 'e2e-root', expires_at: 1.day.from_now); t.set_token('${ROOT_TOKEN}'); t.save!" >/dev/null
 auth=(-H "PRIVATE-TOKEN: ${ROOT_TOKEN}")
 
-echo "==> writer user, group, project (main initialized), Developer membership" >&2
-WRITER_ID=$(curl -fsS "${auth[@]}" -X POST "${URL}/api/v4/users" \
-  -d "username=${WRITER_USER}" -d "email=writer@steward-e2e.invalid" -d "password=${WRITER_PASS}" \
-  -d "force_random_password=false" -d "skip_confirmation=true" | json id)
-GROUP_ID=$(curl -fsS "${auth[@]}" -X POST "${URL}/api/v4/groups" \
-  -d "name=E2E Group" -d "path=${GROUP_PATH}" | json id)
-PROJECT_ID=$(curl -fsS "${auth[@]}" -X POST "${URL}/api/v4/projects" \
-  -d "name=${PROJECT_PATH}" -d "path=${PROJECT_PATH}" -d "namespace_id=${GROUP_ID}" \
-  -d "visibility=private" -d "initialize_with_readme=true" | json id)
-curl -fsS "${auth[@]}" -X POST "${URL}/api/v4/projects/${PROJECT_ID}/members" \
-  -d "user_id=${WRITER_ID}" -d "access_level=30" >/dev/null
-WRITER_TOKEN=$(curl -fsS "${auth[@]}" -X POST "${URL}/api/v4/users/${WRITER_ID}/personal_access_tokens" \
-  -d "name=e2e-writer" -d "scopes[]=api" -d "expires_at=$(date -u -d '+1 day' +%F)" | json token)
+# api METHOD PATH KEY [curl data args...]: prints the step, and on a non-2xx
+# answer prints the status and body before failing.
+api() {
+  local method="$1" path="$2" key="$3"; shift 3
+  local out
+  echo "==> ${method} ${path}" >&2
+  out=$(curl -sS -w '\n%{http_code}' "${auth[@]}" -X "${method}" "${URL}/api/v4${path}" "$@")
+  local status="${out##*$'\n'}"
+  local body="${out%$'\n'*}"
+  case "${status}" in 2*) ;; *) echo "HTTP ${status} for ${method} ${path}: $(head -c 400 <<<"${body}")" >&2; exit 1 ;; esac
+  python3 -c 'import sys, json; print(json.loads(sys.stdin.read())[sys.argv[1]])' "${key}" <<<"${body}"
+}
+
+WRITER_ID=$(api POST /users id -d "username=${WRITER_USER}" -d "email=writer@steward-e2e.invalid" -d "password=${WRITER_PASS}" -d "force_random_password=false" -d "skip_confirmation=true")
+GROUP_ID=$(api POST /groups id -d "name=E2E Group" -d "path=${GROUP_PATH}")
+PROJECT_ID=$(api POST /projects id -d "name=${PROJECT_PATH}" -d "path=${PROJECT_PATH}" -d "namespace_id=${GROUP_ID}" -d "visibility=private" -d "initialize_with_readme=true")
+api POST "/projects/${PROJECT_ID}/members" id -d "user_id=${WRITER_ID}" -d "access_level=30" >/dev/null
+WRITER_TOKEN=$(api POST "/users/${WRITER_ID}/personal_access_tokens" token -d "name=e2e-writer" -d "scopes[]=api" -d "expires_at=$(date -u -d '+1 day' +%F)")
 
 echo "==> project shell runner (API-created, run_untagged=true)" >&2
 # Created through the API rather than `gitlab-runner register`: the DB record is

@@ -86,16 +86,22 @@ persistence:
   size: 10Gi
   annotations: {}
 
-# Option B: rootless podman inside the container needs setuid newuidmap to
-# elevate (allowPrivilegeEscalation) and an unconfined seccomp profile on
-# runtimes whose default profile blocks unprivileged user namespaces.
+# Option B, Kubernetes constraint: nested rootless podman mounts a fresh procfs
+# for each worker, and the kernel only allows that when the daemon container's
+# own /proc is "fully visible" (fs/namespace.c mount_too_revealing). A
+# non-privileged pod has masked and read-only paths bind-mounted under /proc,
+# so the nested mount fails with "operation not permitted" (observed on kind
+# with both crun and runc). The daemon container is therefore privileged,
+# while the daemon PROCESS still runs as the unprivileged uid/gid 10001: no
+# host root, and workers remain isolated by their own user namespace and
+# --network=none. Set securityProfile to "restricted" only on a runtime whose
+# pods have no masked/readonly /proc paths.
+securityProfile: privileged
 podSecurityContext:
   runAsNonRoot: true
   runAsUser: 10001
   runAsGroup: 10001
   fsGroup: 10001
-  seccompProfile:
-    type: Unconfined
 containerSecurityContext:
   allowPrivilegeEscalation: true
   capabilities:

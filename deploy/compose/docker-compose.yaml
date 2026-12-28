@@ -16,17 +16,11 @@ services:
     env_file:
       - path: .env
         required: false
-    # Nested rootless podman needs setuid newuidmap to elevate (no
-    # no-new-privileges), an unconfined seccomp profile, SYS_ADMIN for the
-    # nested mount namespaces, and /dev/fuse for fuse-overlayfs storage.
-    cap_add:
-      - SYS_ADMIN
-    devices:
-      - /dev/fuse:/dev/fuse
-    security_opt:
-      - seccomp=unconfined
-      - apparmor=unconfined
-      - label=disable
+    # Nested rootless podman mounts a fresh procfs per worker; the kernel only
+    # allows that when this container's /proc is fully visible, which docker's
+    # default masked/read-only paths defeat. privileged lifts those; the daemon
+    # process itself still runs as uid 10001 (see the image).
+    privileged: true
     volumes:
       - ./steward.yaml:/etc/steward/steward.yaml:ro
       - steward-data:/var/lib/steward

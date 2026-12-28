@@ -34,6 +34,9 @@ spec:
           command: ["steward"]
           args: ["run", "--config", "/etc/steward/steward.yaml"]
           securityContext:
+            {{- if eq .Values.securityProfile "privileged" }}
+            privileged: true
+            {{- end }}
             {{- toYaml .Values.containerSecurityContext | nindent 12 }}
           env:
             - name: STEWARD_CONFIG
