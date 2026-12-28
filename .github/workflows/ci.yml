@@ -84,7 +84,7 @@ jobs:
           podman run --rm --network=none --entrypoint python "${CI_TAG}" -c "from steward.prompts import TEMPLATE_NAMES, load_template; [load_template(n) for n in TEMPLATE_NAMES]"
       - name: Save image artifact
         run: podman save -o steward-image.tar "${CI_TAG}"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: steward-image
           path: steward-image.tar
@@ -121,7 +121,7 @@ jobs:
             podman system migrate >/dev/null 2>&1 || true
           fi
           podman --version && podman info --format '{{.Host.Security.Rootless}}'
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v5
         with:
           name: steward-image
       - name: Load the delivery image (worker role)
@@ -155,7 +155,7 @@ jobs:
         run: |
           helm lint charts/steward
           helm template t charts/steward -f tests/e2e/ci/kind-values.yaml >/dev/null
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v5
         with:
           name: steward-image
       - name: Create kind cluster and load the daemon image
