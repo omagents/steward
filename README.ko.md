@@ -98,6 +98,21 @@ repos:
     janitor: false
 ```
 
+### 의존성 업데이트 호환성 리뷰
+
+Steward는 Dependabot, Renovate 같은 bot 계정이 연 의존성 업그레이드 변경 요청을 리뷰할 수 있습니다. 이 기능은 옵트인이며 기본적으로 비활성화되어 있습니다. 리포지토리에서 활성화하면 Steward는 작성자가 설정된 bot 목록에 포함되고, 열려 있으며 병합되지 않았고 fork가 아닌 변경 요청을 선택해, 의존성 manifest와 lockfile만 변경하는 변경 요청에 대해 증거 기반의 `compatible` / `incompatible` / `unverifiable` 판정을 내립니다. 증거는 결정론적입니다. 즉 daemon이 수행하는 정렬 그룹과 engines / peer 의존성 제약 검사, 그리고 manifest와 lockfile diff입니다. 릴리스 노트는 증거로 사용하지 않습니다.
+
+설정 키:
+
+- `dependency_bots` —— bot 작성자 목록을 최상위에 한 번만 선언하고 각 리포지토리가 이름으로 참조합니다. bot 로그인 이름은 플랫폼마다 다르므로 각 별칭은 프로바이더 **유형**(`github`, `gitea`, `gitlab`)별로 구분합니다. 참조하는 리포지토리의 프로바이더 유형에 대한 목록이 없는 별칭은 설정 로드 시 실패하며, 어느 리포지토리도 참조하지 않는 별칭은 잘못된 설정으로 거부됩니다.
+- `dependency_review.enabled` —— 기본값은 `false`입니다. 활성화하려면 같은 리포지토리에 `review: true`가 필요합니다.
+- `dependency_review.authors` —— `dependency_bots`의 별칭 또는 단일 리포지토리 배포를 위한 비어 있지 않은 bot 로그인 인라인 목록.
+- `dependency_review.post_comment` —— 기본값은 `false`이며 판정은 로컬 ticket에만 저장됩니다. `true`로 설정하면 판정이 리뷰 댓글 하나로 게시됩니다.
+- `dependency_review.groups` —— 정렬 및 제약 규칙입니다. 각 그룹은 `name`(리포지토리 내 고유), `packages`(정확한 패키지 식별자, 글롭 불가), `require_aligned: true`(모든 패키지가 변경된 manifest 전체에서 하나의 버전으로 해결되어야 함), 그리고 선택적인 `engines`(engine 키 → 같은 그룹의 패키지) 매핑으로 구성됩니다.
+- `dependency_review.max_manifest_paths`(기본값 `20`)와 `dependency_review.max_manifest_bytes`(기본값 `1048576`) —— 변경된 manifest 경로가 이 수를 넘으면 분류를 거부하고, manifest가 이 바이트 수를 넘으면 읽기를 거부합니다.
+
+안전성: 판정은 참고용이며 변경 요청을 approve하거나 merge하지 않습니다. Steward는 lockfile을 직접 작성하지 않으며 lockfile은 변경 요청에 포함되어 들어옵니다. bot 목록은 `allowed_authors`와 별개입니다. `allowed_authors`는 임의의 diff에 대한 일반 리뷰를 권한을 부여하므로 bot 계정을 `allowed_authors`에 추가하지 마세요. 의존성 리뷰는 label을 추가하거나 제거하지 않으며, fork와 bot이 아닌 작성자의 변경 요청은 이 경로로 리뷰되지 않습니다.
+
 ## 프로젝트 상태와 구현
 
 현재 리포지토리에는 승인된 설계 사양, 구현 계획, 런북이 포함되어 있으며 런타임 코드는 아직 구현되지 않았습니다. 구현은 `docs/plans/2026-12-27-steward-implementation.md`의 **Task 1**부터 시작합니다. 배포 단계는 `docs/runbooks/deployment.md`를 참고하세요.

@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- Python >=3.12. Runtime: `PyYAML>=6,<7`, `httpx>=0.27,<1`, `SQLAlchemy>=2,<3`; optional `psycopg[binary]>=3.2,<4` (extra `postgres`), `PyJWT[crypto]>=2.8,<3` (extra `github-app` for `auth_type: github_app`); dev `pytest>=8,<9`.
+- Python >=3.12. Runtime: `PyYAML>=6,<7`, `httpx>=0.27,<1`, `SQLAlchemy>=2,<3`, `node-semver>=0.9,<1` (npm range semantics incl. prerelease tags for dependency-review constraint checks); optional `psycopg[binary]>=3.2,<4` (extra `postgres`), `PyJWT[crypto]>=2.8,<3` (extra `github-app` for `auth_type: github_app`); dev `pytest>=8,<9`.
 - Provider types: `github`, `gitea`, `gitlab`; unknown type fails with available types. New providers are adapters only.
 - **No repository CI is run or configured by Steward.** Platform CI runs after push; Steward reads checks/logs only.
 - `observe` performs no provider/Git/label/comment/review writes. Default is `observe`.
@@ -76,6 +76,7 @@ steward/
 │   │   ├── gitea.py
 │   │   └── gitlab.py
 │   ├── scan.py
+│   ├── dep_review.py
 │   ├── reconcile.py
 │   ├── prompts.py
 │   ├── sanitize.py
@@ -97,6 +98,7 @@ steward/
 │   ├── issue_reply.md
 │   ├── ci_fix.md
 │   ├── pr_review.md
+│   ├── dep_review.md
 │   ├── janitor.md
 │   ├── security_fix.md
 │   └── retro.md
@@ -124,6 +126,7 @@ steward/
     ├── test_prompts.py
     ├── test_golden_prompts.py
     ├── test_scan_reconcile.py
+    ├── test_dep_review.py
     ├── test_sandbox_worker.py
     ├── test_publish.py
     ├── test_maintenance_retro.py
@@ -991,3 +994,173 @@ Recommended execution: **subagent-driven-development** for Tasks 1–12, then na
 - Types are consistent: `CheckSet`, `LabelEvent`, `IssueEdit`, `EditProvenance`, `DiffResult`, `ReviewComment`, `Ticket.work_key`, `Ticket.tracking_only`, `SchemaStatus`, `PublishOutcome`, `transition`, and `SCMProvider` signatures (`token: str | None = None`, `get_git_credentials`, `active_secrets`, `get_issue_edit_provenance`) match across scan/reconcile/publish/orchestrator.
 - Platform CI remains external. Normal regression tests are allowed for code tasks; only eval/security-sensitive tests are protected by default, while retro protects all tests/core code.
 - No live writes are permitted until Task 14 passes. Provider version compatibility, GitHub private-repo `check-runs` access, default workflow permissions, Pi `--help` flags in the pinned image, and GHES GraphQL routing are explicit `doctor` deployment checks.
+
+### Task 15: Dependency review configuration and work-key model
+
+**Spec:** `docs/specs/2026-12-28-dependency-review-design.md` §3, §6.2
+
+**Files:**
+- Modify: `src/steward/config.py`, `src/steward/state.py`, `tests/test_config.py`, `tests/test_models_state.py`
+
+**Interfaces:**
+- `DependencyReviewConfig(enabled: bool, authors: str | tuple[str, ...], post_comment: bool, groups: tuple[DependencyGroupConfig, ...], max_manifest_paths: int, max_manifest_bytes: int)`; `DependencyGroupConfig(name, packages: tuple[str, ...], require_aligned: bool, engines: tuple[tuple[str, str], ...])` (frozen, hashable).
+- `DependencyBotsConfig(entries: Mapping[str, tuple[str, ...]])` with `resolve(provider_type: str) -> tuple[str, ...]`; `Config.dependency_bots: DependencyBotsConfig | None`.
+- `RepoConfig.dependency_review: DependencyReviewConfig | None` (None when the block is absent or `enabled: false`).
+- `make_work_key("dep-review", repo_key, number, head_sha=...)` → `dep-review:<repo>:<n>:<sha>`.
+
+- [ ] **Step 1: Write failing config tests for `dependency_bots` and `dependency_review`**
+
+In `tests/test_config.py`, using the existing minimal-config fixture helper: (a) a top-level `dependency_bots` with one alias holding `github`/`gitea`/`gitlab` lists parses and `config.dependency_bots.resolve("gitea")` returns that list; (b) an alias referenced by no repo raises `ConfigError`; (c) a repo whose provider type has no list under its alias raises `ConfigError`; (d) an alias name with uppercase or a leading digit raises `ConfigError`; (e) an inline `authors: ["dependabot[bot]"]` list is accepted and resolved from the repo itself; (f) `dependency_review.enabled: true` with `review: false` raises `ConfigError`; (g) unknown keys under `dependency_review` or `groups[]` raise `ConfigError`; (h) `require_aligned: false` raises `ConfigError`; (i) a package in two groups raises `ConfigError`; (j) `engines: {dsh: "@deepseek-ai/dsh"}` with `@deepseek-ai/dsh` absent from `packages` raises `ConfigError`; (k) an absent block and `enabled: false` both yield `repo.dependency_review is None`; (l) `max_manifest_paths: 0` raises `ConfigError`.
+
+- [ ] **Step 2: Run the config tests and confirm they fail for the right reason**
+
+`PYTHONPATH=src .omagents/venv/bin/python -m pytest tests/test_config.py -q -k dependency` → failures are `ConfigError`/attribute errors about `dependency_bots`/`dependency_review`, not import errors.
+
+- [ ] **Step 3: Implement the configuration types and parsing**
+
+Add the dataclasses, `_parse_dependency_bots`, `_parse_dependency_review`, `_DEPENDENCY_REVIEW_FIELDS`, `_DEPENDENCY_GROUP_FIELDS`; add `dependency_bots` to `_ROOT_FIELDS` and `dependency_review` to `_REPO_FIELDS`; validate alias references after all repos are parsed in `load_config`.
+
+- [ ] **Step 4: Run the config tests and the full config suite**
+
+`PYTHONPATH=src .omagents/venv/bin/python -m pytest tests/test_config.py -q` → all pass.
+
+- [ ] **Step 5: Write failing work-key tests, then implement**
+
+In `tests/test_models_state.py`: `make_work_key("dep-review", "github:github.com/o/r", 7, head_sha="abc")` equals `dep-review:github:github.com/o/r:7:abc`; `transition("dep-review", PublishOutcome.done)` is `TicketStatus.done`, `needs_human` → `needs_human`, `superseded` → `superseded`, `published` → `None`. Run, watch fail with `ValueError: unknown work key kind`, then add the `dep-review` branch beside `review` in `make_work_key`.
+
+- [ ] **Step 6: Commit** `feat(config): add dependency_bots and dependency_review configuration`
+
+### Task 16: Provider `get_file_at_ref` and `dep-review` marker recognition
+
+**Spec:** `docs/specs/2026-12-28-dependency-review-design.md` §5.2, §8
+
+**Files:**
+- Modify: `src/steward/providers/base.py`, `src/steward/providers/github.py`, `src/steward/providers/gitea.py`, `src/steward/providers/gitlab.py`, `tests/test_provider_contract.py`, `tests/test_provider_github.py`, `tests/test_provider_gitea.py`, `tests/test_provider_gitlab.py`
+
+**Interfaces:**
+- `SCMProvider.get_file_at_ref(repo: RepoRef, path: str, ref: str, *, max_bytes: int = 1048576) -> bytes | None`: raw file content at `ref`; `None` on 404; `ProviderUnsupported` when the file exceeds `max_bytes` or the provider cannot serve raw content at a ref. Never raises for a missing file.
+- Each adapter's review marker regex accepts `steward:(review|dep-review) head=<sha> verdict=<word>` and the review records gain `"kind": "review" | "dep-review"` and `"verdict": str | None`.
+
+- [ ] **Step 1: Write failing contract tests**
+
+In `tests/test_provider_contract.py`, extend the mock handlers so `GET` of the file content endpoint returns `b"module x\n\ngo 1.22\n"` for `go.mod` at `ref=abc`, `404` for `missing.txt`, and a body larger than `max_bytes` for `big.bin`. Assert for all three providers: `get_file_at_ref(ref, "go.mod", "abc") == b"module x\n\ngo 1.22\n"`; `get_file_at_ref(ref, "missing.txt", "abc") is None`; `get_file_at_ref(ref, "big.bin", "abc", max_bytes=8)` raises `ProviderUnsupported`. Add a review-listing case where the bot body is `<!-- steward:dep-review head=abc verdict=incompatible -->` and assert the record has `kind == "dep-review"` and `verdict == "incompatible"`, and that an existing `steward:review` record still has `kind == "review"`.
+
+- [ ] **Step 2: Run and watch fail**
+
+`PYTHONPATH=src .omagents/venv/bin/python -m pytest tests/test_provider_contract.py -q` → `ProviderUnsupported: get_file_at_ref unsupported` and missing `kind`/`verdict` keys.
+
+- [ ] **Step 3: Implement in base and the three adapters**
+
+GitHub: `GET {repo}/contents/{path}?ref={ref}` with `Accept: application/vnd.github.raw+json`; a JSON response with `encoding: base64` is decoded. Gitea: `GET {repo}/contents/{path}?ref={ref}` and base64-decode `content`. GitLab: `GET /projects/{id}/repository/files/{urlencoded path}/raw?ref={ref}`. All three bound the body by `max_bytes` using the existing `HttpxClient` response handling and map 404 → `None`. Extend `_REVIEW_MARKER` to `r"<!--\s*steward:(review|dep-review)\s+head=([0-9a-fA-F]+)(?:\s+verdict=([a-z]+))?\s*-->"` and populate `kind` and `verdict`.
+
+- [ ] **Step 4: Run provider suites**
+
+`PYTHONPATH=src .omagents/venv/bin/python -m pytest tests/test_provider_contract.py tests/test_provider_base.py tests/test_provider_github.py tests/test_provider_gitea.py tests/test_provider_gitlab.py -q` → all pass.
+
+- [ ] **Step 5: Commit** `feat(providers): add get_file_at_ref and dep-review marker recognition`
+
+### Task 17: Classifier, alignment, and constraint checks
+
+**Spec:** `docs/specs/2026-12-28-dependency-review-design.md` §4, §5
+
+**Files:**
+- Create: `src/steward/dep_review.py`, `tests/test_dep_review.py`
+- Modify: `pyproject.toml` (add `node-semver>=0.9,<1`)
+
+**Interfaces:**
+- `Classification(str, Enum)`: `DEPENDENCY`, `MIXED`, `NOT_DEPENDENCY`, `UNREVIEWABLE`.
+- `classify_change_request(changed_paths: Sequence[str], *, manifest_paths_diff: Mapping[str, bool] | None = None, max_manifest_paths: int = 20) -> ClassificationResult(classification, manifest_paths: tuple[str, ...], reason: str)`. `manifest_paths_diff` maps a `package.json` path to `True` when its diff stays inside dependency blocks.
+- `parse_go_mod(text: str) -> dict[str, str]` (module → version, indirect entries included).
+- `check_alignment(manifests: Mapping[str, str], groups: Sequence[DependencyGroupConfig]) -> list[CheckResult]`.
+- `check_constraints(manifests: Mapping[str, str], groups: Sequence[DependencyGroupConfig]) -> list[CheckResult]`.
+- `CheckResult(group: str, check: str, status: "pass" | "fail" | "unverifiable", detail: str, versions: dict[str, list[str]])`.
+
+- [ ] **Step 1: Write failing classification tests**
+
+Cases: only `go.mod`+`go.sum` → `DEPENDENCY`; `go.mod`+`src/a.go` → `MIXED`; only `src/a.go` → `NOT_DEPENDENCY`; only `.github/workflows/ci.yml` → `NOT_DEPENDENCY`; `packages/dsh/package.json` with block-confined diff → `DEPENDENCY`, with a `scripts` hunk → `MIXED`; 21 manifest paths with `max_manifest_paths=20` → `UNREVIEWABLE`; `manifest_paths_diff={"m/package.json": False}` → `MIXED`. Run and watch fail with `ModuleNotFoundError`.
+
+- [ ] **Step 2: Implement the classifier**
+
+Basename matching at any depth against the §4.1 tables; `requirements*.txt` via `fnmatch`.
+
+- [ ] **Step 3: Write failing alignment tests for `go.mod`, then implement**
+
+One `k8s.io/api` bumped alone → `fail` with `versions` showing both values; all three aligned → `pass`; `// indirect` ignored; a group package absent from every manifest → `fail`; two manifests (`go.mod`, `sub/go.mod`) both declaring the group at different versions → `fail`; identical → `pass`.
+
+- [ ] **Step 4: Write failing constraint tests for npm, then implement**
+
+`engines.dsh: ">=0.4.0-rc.1 <0.4.1-0"` with `@deepseek-ai/dsh` at `0.4.0-rc.2` → `pass`; at `0.4.1-0` → `fail`; a peer range `^4.6.0` with `zod` at `4.6.6` → `pass`, at `5.0.0` → `fail`; a range `valid_range` rejects → `unverifiable`; a peer dependency with no same-manifest resolution → `unverifiable`.
+
+- [ ] **Step 5: Run the module suite and the full suite**
+
+`PYTHONPATH=src .omagents/venv/bin/python -m pytest tests/test_dep_review.py -q` then the full `pytest -q` → all pass. Add `node-semver>=0.9,<1` to `pyproject.toml` dependencies.
+
+- [ ] **Step 6: Commit** `feat(dep-review): add classifier, alignment, and constraint checks`
+
+### Task 18: Scanner, publisher, lockfile guard, orchestrator, and prompt
+
+**Spec:** `docs/specs/2026-12-28-dependency-review-design.md` §6, §7, §10
+
+**Files:**
+- Modify: `src/steward/scan.py`, `src/steward/publish.py`, `src/steward/validation.py`, `src/steward/orchestrator.py`, `src/steward/prompts.py`, `tests/test_scan_reconcile.py`, `tests/test_publish.py`, `tests/test_adversarial.py`, `tests/test_prompts.py`, `tests/test_golden_prompts.py`
+- Create: `prompts/dep_review.md`
+
+**Interfaces:**
+- `scan_dependency_reviews(config, providers, store, refs, repo, *, now=None) -> ScanResult` registered in `_SCAN_BY_KIND` as `dep-review`.
+- `Publisher.finalize_dep_review(ticket, *, verdict: str, body: str, cr: ChangeRequest | None = None) -> PublishResult`.
+- `validate_write(operation="dep-review")`: open, not fork, author in resolved bot list, head equal to ticket head; no `steward/` or `allowed_authors` requirement.
+- `validate_patch_for_publication(..., ticket_kind="ci-fix")` rejects lockfiles.
+- `parse_dep_review_output(text) -> DepVerdict(verdict, summary, findings)` with `verdict ∈ {compatible, incompatible, unverifiable}`; a deterministic `fail` forces `incompatible`; `approve`/unknown → `unverifiable`.
+- `dep-review` tickets never set `notification_pending`; `_retry_pending_notifications` skips them.
+
+- [ ] **Step 1: Write failing scanner tests**
+
+Bot-authored `dependency` PR → one `ScanItem(kind="dep-review")`; fork → none; author not in list → none; `observe` mode → none; existing done ticket for the same head → none; bot marker on the CR → none; `not-dependency` → none; `allowed_authors` containing the bot but bot list not → none.
+
+- [ ] **Step 2: Implement the scanner**
+
+Selection per spec §6.1; classification via `classify_change_request` with `get_change_request_files`; `package.json` block detection from the diff text; `unreviewable` still produces a ticket with `classification` in `payload`.
+
+- [ ] **Step 3: Write failing publisher/validator tests**
+
+`finalize_dep_review` with `post_comment: false` returns `done` and the provider sees no write; with `post_comment: true` submits one review whose body ends with the marker; a second call for the same head returns `done` via marker without a second write; a live head different from the ticket head on Gitea/GitLab → `superseded`; GitHub `submit_change_request_review` raising 422 → `needs_human` without a `post_change_request_comment`; author not in list → `needs_human` with reason, no write; no label call in any path; `validate_patch_for_publication` with a `go.sum` hunk and `ticket_kind="ci-fix"` → reason `lockfile changes are forbidden`.
+
+- [ ] **Step 4: Implement publisher, validator, lockfile guard**
+
+Reuse `finalize_review`'s sanitizer/marker logic; keep `finalize_review` unchanged for `review`.
+
+- [ ] **Step 5: Write failing orchestrator and prompt tests, then implement**
+
+`_execute_item` for a `dep-review` ticket renders `dep_review.md` with `classification`, `manifest_paths`, `check_results`, `constraints`, `diff`, `memory`; a worker returning `{"verdict":"compatible",...}` with a failing check result yields `incompatible`; `_retry_pending_notifications` ignores a `dep-review` ticket with `notification_pending=True` (defensive). Golden prompt test: the rendered prompt contains the untrusted-data preamble and the marker `check_results` block.
+
+- [ ] **Step 6: Run the full suite**
+
+`PYTHONPATH=src .omagents/venv/bin/python -m pytest -q` → all pass, skips unchanged (live E2E and Postgres).
+
+- [ ] **Step 7: Commit** `feat(dep-review): scan, publish, and orchestrate dependency review verdicts`
+
+### Task 19: Documentation, example configuration, and website alignment
+
+**Spec:** `docs/specs/2026-12-28-dependency-review-design.md` §12
+
+**Files:**
+- Modify: `docs/specs/2026-12-27-steward-design.md`, `docs/plans/2026-12-27-steward-implementation.md` (File Structure, Global Constraints), `config/steward.example.yaml`, `README.md`, `README.zh-cn.md`, `README.ja.md`, `README.ko.md`, `README.tr.md`, `CHANGELOG.md`
+- Modify (sibling repo): `../omagents.github.io/content/topics/steward.md`, `zh-cn-steward.md`, `ja-steward.md`, `ko-steward.md`, `tr-steward.md`
+
+- [ ] **Step 1: Revise the main spec to Revision 32**
+
+§1 capability list gains dependency-update compatibility review; §10 adds the `dep-review` work key and transitions; §12 records the revision and links the new spec.
+
+- [ ] **Step 2: Update the plan's File Structure and Global Constraints**
+
+Add `src/steward/dep_review.py`, `prompts/dep_review.md`, the `node-semver` runtime dependency, and the dep-review invariants (advisory only, never labels, `allowed_authors` untouched).
+
+- [ ] **Step 3: Extend `config/steward.example.yaml`** with `dependency_bots` and one `dependency_review` block (commented as opt-in).
+
+- [ ] **Step 4: Update five READMEs and five website pages** with the configuration block, behaviour, and the advisory-only statement; add a `CHANGELOG.md` `[Unreleased]` entry.
+
+- [ ] **Step 5: Verify website checks**
+
+`cd ../omagents.github.io && zola build && python3 build/check_links.py && python3 build/test_docs_examples.py`; any check that cannot run is reported as not verified.
+
+- [ ] **Step 6: Commit** `docs: document dependency-update compatibility review`

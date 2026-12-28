@@ -98,6 +98,21 @@ repos:
     janitor: false
 ```
 
+### 依赖更新兼容性评审
+
+Steward 可以评审由 Dependabot、Renovate 等 bot 账号发起的依赖升级变更请求。该功能为可选项，默认关闭。为仓库启用后，Steward 会筛选作者在已配置 bot 列表中、处于打开且未合并状态的非 fork 变更请求；对于只改动依赖清单（manifest）和 lockfile 的变更请求，给出基于证据的 `compatible` / `incompatible` / `unverifiable` 结论。证据是确定性的：daemon 执行的对齐分组以及 engines / peer 依赖约束检查，再加上 manifest 和 lockfile 的 diff。release notes 不作为证据。
+
+配置项：
+
+- `dependency_bots` —— 顶层 bot 作者列表，只声明一次，由各仓库按名称引用。每个别名按 provider **类型**（`github`、`gitea`、`gitlab`）分组，因为各平台的 bot 登录名不同。别名缺少引用仓库对应 provider 类型的列表时，加载配置失败；没有任何仓库引用的别名会被视为无效配置而拒绝。
+- `dependency_review.enabled` —— 默认 `false`。启用时要求同一仓库设置 `review: true`。
+- `dependency_review.authors` —— `dependency_bots` 中的别名，或用于单仓库部署的内联非空 bot 登录名列表。
+- `dependency_review.post_comment` —— 默认 `false`：结论只保存在本地 ticket 上。设为 `true` 时，结论以一条 review comment 发布。
+- `dependency_review.groups` —— 对齐与约束规则。每个分组包含 `name`（仓库内唯一）、`packages`（精确的包标识，不支持通配符）、`require_aligned: true`（所有包在改动的 manifest 中必须解析为同一个版本），以及可选的 `engines` 映射（engine 键 → 同一分组内的包）。
+- `dependency_review.max_manifest_paths`（默认 `20`）与 `dependency_review.max_manifest_bytes`（默认 `1048576`）—— 改动的 manifest 路径数超过该上限时拒绝分类；manifest 超过该字节上限时拒绝读取。
+
+安全说明：该结论仅为建议，永远不会 approve 或合并变更请求。Steward 从不编写 lockfile；lockfile 随变更请求一起提供。bot 列表独立于 `allowed_authors`——后者授权对任意 diff 的常规评审——请勿将 bot 账号加入 `allowed_authors`。依赖评审从不添加或移除 label；fork 以及非 bot 作者的变更请求永远不会走这条评审路径。
+
 ## 项目状态与实施
 
 仓库目前包含已批准的设计规格、实施计划和运维手册；运行时代码尚未实现。实施从 `docs/plans/2026-12-27-steward-implementation.md` 的 **Task 1** 开始。部署步骤见 `docs/runbooks/deployment.md`。

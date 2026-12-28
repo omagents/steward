@@ -98,6 +98,21 @@ repos:
     janitor: false
 ```
 
+### Bağımlılık güncellemesi uyumluluk incelemesi
+
+Steward, Dependabot veya Renovate gibi bot hesaplarının açtığı bağımlılık yükseltme değişiklik isteklerini inceleyebilir. Bu özellik isteğe bağlıdır ve varsayılan olarak kapalıdır. Bir depo için etkinleştirildiğinde Steward, yazarı yapılandırılmış bot listesinde olan, açık ve birleştirilmemiş, fork olmayan değişiklik isteklerini seçer ve yalnızca bağımlılık manifest'leri ile lockfile'ları değiştiren istekler için kanıta dayalı bir `compatible` / `incompatible` / `unverifiable` kararı verir. Kanıt belirleyicidir: daemon'ın yürüttüğü hizalama grupları ile engines / peer bağımlılığı kısıt denetimleri ve manifest ile lockfile diff'i. Sürüm notları kanıt olarak kullanılmaz.
+
+Yapılandırma anahtarları:
+
+- `dependency_bots` —— bot yazar listeleri; en üst düzeyde bir kez tanımlanır ve depolar tarafından ada göre referans verilir. Bot oturum adları platforma göre farklılık gösterdiğinden her takma ad sağlayıcı **türüne** (`github`, `gitea`, `gitlab`) göre anahtarlanır. Bir deponun sağlayıcı türü için liste içermeyen bir takma ad yükleme sırasında hataya yol açar; hiçbir deponun referans vermediği bir takma ad geçersiz yapılandırma olarak reddedilir.
+- `dependency_review.enabled` —— varsayılan `false`. Etkinleştirmek aynı depoda `review: true` gerektirir.
+- `dependency_review.authors` —— `dependency_bots` içindeki bir takma ad veya tek depolu kurulumlar için boş olmayan bir bot oturum adı satır içi listesi.
+- `dependency_review.post_comment` —— varsayılan `false`: karar yalnızca yerel ticket'ta saklanır. `true` olduğunda tek bir inceleme yorumu olarak gönderilir.
+- `dependency_review.groups` —— hizalama ve kısıt kuralları. Her grubun `name` (depo içinde benzersiz), `packages` (tam paket tanımlayıcıları, glob yok), `require_aligned: true` (her paket değişen manifest'lerde tek bir sürüme çözülmelidir) alanları ve isteğe bağlı olarak bir engine anahtarını aynı gruptaki bir pakete eşleyen `engines` eşlemesi bulunur.
+- `dependency_review.max_manifest_paths` (varsayılan `20`) ve `dependency_review.max_manifest_bytes` (varsayılan `1048576`) —— değişen manifest yolu sayısı bu sayıyı aşarsa sınıflandırmayı reddeder; bir manifest bu bayt sayısını aşarsa okumayı reddeder.
+
+Güvenlik: karar tavsiye niteliğindedir ve bir değişiklik isteğini asla onaylamaz veya birleştirmez. Steward hiçbir zaman lockfile yazmaz; lockfile'lar değişiklik isteği içinde gelir. Bot listesi `allowed_authors` listesinden ayrıdır; `allowed_authors` rastgele diff'lerin normal incelemesini yetkilendirir, bu nedenle bot hesaplarını `allowed_authors` listesine eklemeyin. Bağımlılık incelemesi hiçbir zaman label eklemez veya kaldırmaz; fork'lar ve bot olmayan yazarlar bu yol üzerinden asla incelenmez.
+
 ## Proje durumu ve uygulama
 
 Depoda şu anda onaylanmış tasarım belirtimi, uygulama planı ve kılavuzlar bulunmaktadır; çalışma zamanı kodu henüz uygulanmamıştır. Uygulama `docs/plans/2026-12-27-steward-implementation.md` içindeki **Task 1**'den başlar. Dağıtım adımları `docs/runbooks/deployment.md` içindedir.

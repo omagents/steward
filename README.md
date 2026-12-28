@@ -98,6 +98,21 @@ repos:
     janitor: false
 ```
 
+### Dependency-update compatibility review
+
+Steward can review dependency-upgrade change requests opened by bot accounts such as Dependabot or Renovate. The feature is opt-in and disabled by default. When it is enabled for a repository, Steward selects open, unmerged, non-fork change requests whose author is in the configured bot list and, for change requests that touch only dependency manifests and lockfiles, produces an evidence-based `compatible` / `incompatible` / `unverifiable` verdict. The evidence is deterministic: alignment groups and engine/peer-dependency constraints checked by the daemon, plus the manifest and lockfile diff. Release notes are not evidence.
+
+Configuration keys:
+
+- `dependency_bots` — top-level bot author lists, declared once and referenced by name. Each alias is keyed by provider **type** (`github`, `gitea`, `gitlab`) because bot login names differ per platform. An alias with no list for a referencing repository's provider type fails at load time, and an alias that no repository references is rejected as dead configuration.
+- `dependency_review.enabled` — `false` by default. Enabling it requires `review: true` on the same repository.
+- `dependency_review.authors` — an alias from `dependency_bots`, or an inline non-empty list of bot logins for a single-repository deployment.
+- `dependency_review.post_comment` — `false` by default: the verdict is stored on the local ticket only. When `true`, it is posted as one review comment.
+- `dependency_review.groups` — alignment and constraint rules. Each group has `name` (unique within the repository), `packages` (exact package identifiers, no globs), `require_aligned: true` (every package must resolve to one version across the changed manifests), and an optional `engines` mapping from engine key to a package in the same group.
+- `dependency_review.max_manifest_paths` (default `20`) and `dependency_review.max_manifest_bytes` (default `1048576`) — refuse classification above this many changed manifest paths, and refuse to read a manifest above this byte cap.
+
+Safety: the verdict is advisory and never approves or merges a change request. Steward never authors lockfiles; they arrive inside the change request. The bot list is separate from `allowed_authors`, which authorizes ordinary review of arbitrary diffs — do not add bot accounts to `allowed_authors`. Dependency review never adds or removes labels, and forks and non-bot authors are never reviewed by this path.
+
 ## Project status and implementation
 
 The repository currently holds the approved design spec, implementation plan, and runbooks; runtime code has not been implemented yet. Implementation starts from **Task 1** in `docs/plans/2026-12-27-steward-implementation.md`. Deployment steps are in `docs/runbooks/deployment.md`.

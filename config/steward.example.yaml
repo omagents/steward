@@ -72,6 +72,18 @@ retro:
   target_repo: ""
   interval_days: 7
 
+# Bot author lists for the opt-in dependency-update compatibility review
+# (repos[].dependency_review below). Declared once here and referenced by alias.
+# Each alias is keyed by provider TYPE (github / gitea / gitlab), not provider
+# name, because bot login names differ per platform. An alias that has no list
+# for a referencing repository's provider type fails at load time, and an alias
+# that no repository references is rejected as dead configuration.
+dependency_bots:
+  upgrade-bots:
+    github: ["dependabot[bot]", "renovate[bot]"]  # quote login names containing [ ]
+    gitea: [renovate]
+    gitlab: [renovate-bot]
+
 repos:
   - url: https://github.com/openstor/openstor
     provider: github
@@ -91,6 +103,24 @@ repos:
       interval_hours: 168
       unavailable_backoff_hours: 6
       allow_lockfile_changes: false
+    # Opt-in dependency-update compatibility review; disabled by default.
+    # When enabled, change requests authored by the referenced bot accounts
+    # that touch only dependency manifests/lockfiles receive an evidence-based
+    # `compatible` / `incompatible` / `unverifiable` verdict. The verdict is
+    # advisory: it never approves or merges. Steward never authors lockfiles.
+    # Keep bot accounts out of allowed_authors; that list authorizes ordinary
+    # review of arbitrary diffs.
+    dependency_review:
+      enabled: false                  # requires review: true; enabled: true with review: false fails validation
+      authors: upgrade-bots           # alias from dependency_bots above, or an inline non-empty list of bot logins
+      post_comment: false             # false: verdict stored on the local ticket only; true: posted as one review comment
+      max_manifest_paths: 20          # refuse classification above this many changed manifest paths
+      max_manifest_bytes: 1048576     # per-file byte cap when reading a manifest at the change-request head
+      groups:
+        - name: kubernetes-client
+          packages: ["k8s.io/api", "k8s.io/apimachinery", "k8s.io/client-go"]  # exact identifiers; no globs
+          require_aligned: true       # every package must resolve to one version across the changed manifests
+          # engines: { dsh: "@deepseek-ai/dsh" }  # optional: engine key -> a package listed in this group's packages; the engines range must be satisfied by that package's resolved version
     janitor: false
     janitor_interval_hours: 168
     janitor_unavailable_backoff_hours: 6
