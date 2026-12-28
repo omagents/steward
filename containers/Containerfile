@@ -64,7 +64,7 @@ COPY prompts/ /opt/steward/prompts/
 COPY pyproject.toml README.md /opt/steward/
 COPY containers/forwarder.sh /usr/local/bin/steward-forwarder
 RUN chmod 0755 /usr/local/bin/steward-forwarder \
-    && pip install --no-cache-dir -e "/opt/steward[postgres,github-app]" \
+    && PIP_ROOT_USER_ACTION=ignore pip install --no-cache-dir -e "/opt/steward[postgres,github-app]" \
     && python -c "from steward.prompts import TEMPLATE_NAMES, load_template; [load_template(n) for n in TEMPLATE_NAMES]" \
     && steward --help >/dev/null \
     && mkdir -p /home/steward/.config/containers \
