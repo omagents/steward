@@ -131,6 +131,53 @@ jobs:
           STEWARD_RUN_SANDBOX_TESTS: "1"
         run: python -m pytest tests/integration -q
 
+  # The deployed product: install the chart on a kind cluster with the image
+  # built in this run, and prove option B end to end -- the daemon pod runs
+  # nested rootless podman and pulls/launches the worker image. Requires the
+  # canary pushed by `image`, so it runs on non-PR events only.
+  e2e-chart:
+    name: e2e chart (kind)
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    needs: image
+    steps:
+      - uses: actions/checkout@v7
+      - name: Tools (helm, kind)
+        run: |
+          helm version --short
+          if ! command -v kind >/dev/null 2>&1; then
+            curl -fsSL -o /tmp/kind https://kind.sigs.k8s.io/dl/v0.33.0/kind-linux-amd64
+            sudo install -m 0755 /tmp/kind /usr/local/bin/kind
+          fi
+          kind version
+      - name: Lint and render the chart
+        run: |
+          helm lint charts/steward
+          helm template t charts/steward -f tests/e2e/ci/kind-values.yaml >/dev/null
+      - uses: actions/download-artifact@v4
+        with:
+          name: steward-image
+      - name: Create kind cluster and load the daemon image
+        run: |
+          kind create cluster --wait 5m --name steward-e2e
+          kind load image-archive --name steward-e2e steward-image.tar
+      - name: Install the chart
+        run: helm upgrade --install steward charts/steward -f tests/e2e/ci/kind-values.yaml --wait --timeout 5m
+      - name: Option B spike - nested rootless podman inside the daemon pod
+        run: kubectl exec deploy/steward -- podman run --rm --network=none ghcr.io/omagents/steward:canary pi --version
+      - name: Doctor (proxy + Pi RPC smoke through the nested worker)
+        run: kubectl exec deploy/steward -- steward doctor --config /etc/steward/steward.yaml
+      - name: Diagnostics on failure
+        if: failure()
+        run: |
+          kubectl describe deploy/steward || true
+          kubectl logs deploy/steward --tail=200 || true
+          kubectl exec deploy/steward -- podman info || true
+      - name: Teardown
+        if: always()
+        run: kind delete cluster --name steward-e2e || true
+
   # Disposable Gitea 1.22.6 as a service container, provisioned by
   # tests/e2e/ci/provision-gitea.sh (first-run install form, admin + writer
   # users with scoped tokens, private repo with the writer as a write

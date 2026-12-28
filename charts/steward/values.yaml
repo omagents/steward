@@ -1,0 +1,107 @@
+# Steward Helm chart (deployment model B: the daemon runs nested rootless podman
+# inside its own container to launch untrusted workers).
+image:
+  repository: ghcr.io/omagents/steward
+  # Pin by digest in production, e.g. ghcr.io/omagents/steward@sha256:...
+  tag: canary
+  pullPolicy: IfNotPresent
+  pullSecrets: []
+
+nameOverride: ""
+fullnameOverride: ""
+
+# The daemon's steward.yaml, rendered verbatim into a ConfigMap. Provider
+# tokens use `env:NAME` references; put the values in `secrets` (or supply an
+# existing Secret) and reference the same NAME here.
+config: |
+  version: 1
+  server:
+    name: steward
+    state_dir: /var/lib/steward/state
+    poll_interval_seconds: 60
+    log_level: info
+  storage:
+    backend: sqlite
+    sqlite_path: /var/lib/steward/state/state.db
+  providers: []
+  agent:
+    runtime: pi-rpc
+    sandbox: podman
+    # Workers are the same image as the daemon (one artifact). The daemon pulls
+    # it into its nested container storage, so the pod needs registry egress
+    # unless the storage volume is pre-seeded.
+    image: ghcr.io/omagents/steward:canary
+    container_uid: 10001
+    container_gid: 10001
+    container_socket_path: /var/lib/steward/state/run/egress.sock
+    provider: openai
+    api_protocol: openai-responses
+    model: gpt-5.4
+    model_proxy_url: http://127.0.0.1:18765
+    proxy_token_ttl_seconds: 3600
+    max_patch_bytes: 2097152
+    max_worker_output_bytes: 8388608
+    timeout_seconds: 3600
+  egress_proxy:
+    socket_path: /var/lib/steward/state/run/egress.sock
+    model_upstream_url: https://api.openai.com
+    model_upstream_token: env:STEWARD_MODEL_API_KEY
+    model_auth_header: Authorization
+    max_requests_per_task: 100
+    max_total_tokens_per_task: 500000
+    max_response_bytes_per_task: 16777216
+    model_allowed_methods_paths:
+      - [POST, /v1/chat/completions]
+      - [POST, /v1/responses]
+      - [POST, /v1/messages]
+    osv_upstream_url: https://api.osv.dev
+    osv_proxy_prefix: /osv
+    osv_allowed_methods_paths:
+      - [POST, /v1/query]
+      - [POST, /v1/querybatch]
+      - [GET, /v1/vulns/*]
+    allowed_routes: [model, osv]
+  retro:
+    enabled: false
+    target_repo: ""
+    interval_days: 7
+  repos: []
+
+# Literal secret values (stringData). Reference them from `config` as env:NAME.
+secrets: {}
+#  STEWARD_GITHUB_TOKEN: ...
+#  STEWARD_MODEL_API_KEY: ...
+
+# Use an existing Secret (with the same keys) instead of rendering `secrets`.
+existingSecret: ""
+
+extraEnv: []
+#  - name: HTTPS_PROXY
+#    value: http://proxy.example:3128
+
+persistence:
+  enabled: true
+  storageClass: ""
+  accessModes: [ReadWriteOnce]
+  size: 10Gi
+  annotations: {}
+
+# Option B: rootless podman inside the container needs setuid newuidmap to
+# elevate (allowPrivilegeEscalation) and an unconfined seccomp profile on
+# runtimes whose default profile blocks unprivileged user namespaces.
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  seccompProfile:
+    type: Unconfined
+containerSecurityContext:
+  allowPrivilegeEscalation: true
+  capabilities:
+    add: [SYS_ADMIN]
+
+resources: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}

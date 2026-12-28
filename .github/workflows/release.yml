@@ -1,0 +1,64 @@
+# Release: build the versioned image and publish it together with the Helm
+# chart as OCI artifacts (design spec Revision 33):
+#   ghcr.io/omagents/steward:<version>, :latest
+#   ghcr.io/omagents/charts/steward:<version>
+# Charts are built only here; ordinary pushes publish only the :canary image.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release version without the leading v (e.g. 0.1.0); must match Chart.appVersion semantics
+        required: true
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/omagents/steward
+  CHART_OCI: ghcr.io/omagents/charts
+
+jobs:
+  release:
+    name: image + chart
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Normalize version (strip leading v)
+        id: v
+        run: echo "version=${VERSION#v}" >> "$GITHUB_OUTPUT"
+      - name: Build the image
+        run: podman build -t "${IMAGE}:${{ steps.v.outputs.version }}" -f containers/Containerfile .
+      - name: Smoke both roles
+        run: |
+          podman run --rm --network=none --entrypoint pi "${IMAGE}:${{ steps.v.outputs.version }}" --version
+          podman run --rm --network=none --entrypoint steward "${IMAGE}:${{ steps.v.outputs.version }}" --help >/dev/null
+      - name: Push image (:version and :latest)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "${GITHUB_TOKEN}" | podman login ghcr.io -u "${{ github.actor }}" --password-stdin
+          podman push "${IMAGE}:${{ steps.v.outputs.version }}"
+          podman tag "${IMAGE}:${{ steps.v.outputs.version }}" "${IMAGE}:latest"
+          podman push "${IMAGE}:latest"
+      - name: Package and push the chart
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          helm package charts/steward --app-version "${{ steps.v.outputs.version }}" --version "${{ steps.v.outputs.version }}"
+          echo "${GITHUB_TOKEN}" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
+          helm push "steward-${{ steps.v.outputs.version }}.tgz" "oci://${CHART_OCI}"
+      - name: Summary
+        run: |
+          {
+            echo "## Release ${{ steps.v.outputs.version }}"
+            echo "- image: \`${IMAGE}:${{ steps.v.outputs.version }}\` (also \`latest\`)"
+            echo "- chart: \`helm upgrade --install steward oci://ghcr.io/omagents/charts/steward --version ${{ steps.v.outputs.version }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
