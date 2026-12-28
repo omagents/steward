@@ -16,7 +16,14 @@ WRITER_PASS="steward-e2e-writer-pw"
 GROUP_PATH="e2e-group"
 PROJECT_PATH="steward-e2e"
 
-json() { python3 -c 'import sys, json; print(json.loads(sys.stdin.read())[sys.argv[1]])' "$1"; }
+# Parse one key from a JSON body; on a non-JSON body print it so the failing
+# request is visible in the job log.
+json() {
+  local body
+  body="$(cat)"
+  python3 -c 'import sys, json; print(json.loads(sys.stdin.read())[sys.argv[1]])' "$1" <<<"${body}" \
+    || { echo "request returned a non-JSON body: $(head -c 400 <<<"${body}")" >&2; return 1; }
+}
 
 echo "==> waiting for GitLab readiness at ${URL}" >&2
 for _ in $(seq 1 120); do

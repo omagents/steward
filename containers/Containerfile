@@ -33,7 +33,7 @@ ARG PI_VERSION
 # (option B); acl/git for the Publisher; socat for the worker forwarder.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        podman fuse-overlayfs uidmap acl \
+        podman fuse-overlayfs uidmap acl runc \
         git git-lfs openssh-client \
         socat ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
@@ -68,7 +68,11 @@ RUN chmod 0755 /usr/local/bin/steward-forwarder \
     && python -c "from steward.prompts import TEMPLATE_NAMES, load_template; [load_template(n) for n in TEMPLATE_NAMES]" \
     && steward --help >/dev/null \
     && mkdir -p /home/steward/.config/containers \
-    && printf '[engine]\ncgroup_manager = "cgroupfs"\nevent_logger = "journald"\ntmp_dir = "/tmp"\n' \
+    # runc (not crun) for the nested containers: crun writes
+    # /proc/sys/net/ipv4/ping_group_range while setting up a network namespace
+    # and fails on the read-only /proc/sys of a non-privileged Kubernetes pod;
+    # runc does not touch that sysctl.
+    && printf '[engine]\nruntime = "runc"\ncgroup_manager = "cgroupfs"\nevent_logger = "journald"\ntmp_dir = "/tmp"\n' \
        > /home/steward/.config/containers/containers.conf \
     && chown -R steward:steward /home/steward/.config
 
