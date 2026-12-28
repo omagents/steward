@@ -1,0 +1,44 @@
+# Disposable GitLab CE + shell runner for the live-provider E2E job in GitHub
+# Actions (docs/runbooks/provider-e2e.md). Brought up only for that job and
+# torn down afterwards; never point this at production.
+#
+# Topology: the job VM reaches GitLab at http://127.0.0.1:18080 (pytest and
+# the provisioning API calls); the runner container reaches it at
+# http://gitlab on the compose network (runner API + job clones via clone_url).
+
+services:
+  gitlab:
+    image: docker.io/gitlab/gitlab-ce:17.5.2-ce.0
+    container_name: steward-e2e-gitlab
+    hostname: gitlab-e2e.local
+    shm_size: 256m
+    environment:
+      GITLAB_ROOT_PASSWORD: ${GITLAB_ROOT_PASSWORD:?required}
+      GITLAB_OMNIBUS_CONFIG: >-
+        external_url 'http://gitlab';
+        nginx['listen_port'] = 80;
+        gitlab_rails['gitlab_shell_ssh_port'] = 2222;
+        prometheus['enable'] = false;
+        gitlab_rails['initial_root_password'] = '${GITLAB_ROOT_PASSWORD}';
+    ports:
+      - "127.0.0.1:18080:80"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost/-/readiness"]
+      interval: 15s
+      timeout: 10s
+      retries: 60
+      start_period: 120s
+
+  runner:
+    image: docker.io/gitlab/gitlab-runner:17.5.2-alpine
+    container_name: steward-e2e-gitlab-runner
+    depends_on:
+      gitlab:
+        condition: service_healthy
+    # The stock runner image lacks git, which the shell executor needs to clone.
+    command: >-
+      sh -c "apk add --no-cache git >/dev/null &&
+      exec gitlab-runner run --user gitlab-runner --config /etc/gitlab-runner/config.toml"
+    volumes:
+      # Written by provision-gitlab.sh before this service starts.
+      - ${RUNNER_CONFIG_DIR:?required}:/etc/gitlab-runner:ro

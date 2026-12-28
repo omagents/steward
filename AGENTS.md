@@ -108,7 +108,7 @@ steward/
 │   ├── CODE_OF_CONDUCT.md
 │   ├── ISSUE_TEMPLATE/
 │   ├── PULL_REQUEST_TEMPLATE.md
-│   └── workflows/ci.yml     # Unprivileged dev CI: pytest on Python 3.12/3.13 with a PostgreSQL service
+│   └── workflows/ci.yml     # Unprivileged dev CI: pytest 3.12/3.13 + PostgreSQL; real-podman sandbox; disposable Gitea/GitLab/GitHub live E2E (tests/e2e/ci/)
 ├── docs/
 │   ├── specs/2026-12-27-steward-design.md
 │   ├── plans/2026-12-27-steward-implementation.md
@@ -117,7 +117,8 @@ steward/
 │       ├── onboarding-repo.md
 │       ├── pilot-openstor.md
 │       ├── drycc-local.md
-│       └── retro-and-evolution.md
+│       ├── retro-and-evolution.md
+│       └── provider-e2e.md
 ├── AGENTS.md
 ├── CHANGELOG.md
 ├── CONTRIBUTING.md

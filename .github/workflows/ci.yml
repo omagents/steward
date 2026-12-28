@@ -4,10 +4,16 @@ on:
   push:
     branches: [main]
   pull_request:
+    branches: [main]
+  schedule:
+    - cron: "0 3 * * *" # nightly: the heavy live-provider legs
+  workflow_dispatch:
 
 # This repository's own CI is unprivileged by design (design spec invariant
-# 11): read-only token, no secrets, no deployment or registry access. The
-# Steward daemon never runs repository CI; this workflow is for developers.
+# 11): read-only token, and no secrets on pull_request runs, so a Steward-
+# authored `steward/*` branch or a bot-authored PR can never reach a credential.
+# The only secret-bearing job (e2e-github) runs on push to main, the nightly
+# schedule, and manual dispatch only.
 permissions:
   contents: read
 
@@ -49,3 +55,141 @@ jobs:
         run: python -m pip install -e ".[postgres]" "pytest>=8,<9"
       - name: Test
         run: python -m pytest -q
+
+  # Real rootless podman, real git: hook/filter non-execution, sandbox
+  # isolation, and no canary secret in environments, artifacts, or outbound
+  # bodies (tests/integration/test_real_git_podman.py).
+  sandbox:
+    name: podman sandbox
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      PI_VERSION: "0.70.6" # pinned for CI; deployments pin by digest
+      STEWARD_TEST_WORKER_IMAGE: localhost/steward-test-worker:ci
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: python -m pip install -e . "pytest>=8,<9"
+      - name: Rootless podman is available
+        run: |
+          # The sandbox path maps the worker to container UID 10001 via podman
+          # unshare, which needs subuid/subgid ranges for the runner user.
+          if ! grep -q "^${USER}:" /etc/subuid; then
+            sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535 "${USER}"
+            podman system migrate >/dev/null 2>&1 || true
+          fi
+          podman --version && podman info --format '{{.Host.Security.Rootless}}'
+      - name: Build the worker image from the production Containerfile
+        run: podman build -t "${STEWARD_TEST_WORKER_IMAGE}" --build-arg "PI_VERSION=${PI_VERSION}" -f containers/worker/Containerfile containers/worker
+      - name: Test
+        env:
+          STEWARD_RUN_SANDBOX_TESTS: "1"
+        run: python -m pytest tests/integration -q
+
+  # Disposable Gitea 1.22.6 as a service container, provisioned by
+  # tests/e2e/ci/provision-gitea.sh (first-run install form, admin + writer
+  # users with scoped tokens, private repo with the writer as a write
+  # collaborator). No secrets: everything is created inside the job.
+  e2e-gitea:
+    name: e2e gitea
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      gitea:
+        image: docker.io/gitea/gitea:1.22.6
+        env:
+          GITEA__server__ROOT_URL: http://127.0.0.1:3000/
+          GITEA__server__HTTP_PORT: "3000"
+          GITEA__service__DISABLE_REGISTRATION: "true"
+          GITEA__ssh__DISABLE_SSH: "true"
+        ports: ["3000:3000"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: python -m pip install -e . "pytest>=8,<9"
+      - name: Provision disposable Gitea
+        run: tests/e2e/ci/provision-gitea.sh >> "$GITHUB_ENV"
+      - name: Test
+        env:
+          STEWARD_RUN_PROVIDER_E2E: "1"
+          PYTHONPATH: src
+        run: python -m pytest tests/e2e/test_live_providers.py -q -k gitea
+
+  # Disposable GitLab CE 17.5.2 with a real shell runner (docker compose).
+  # Heavy (~3 GB image, several minutes to boot), so it runs on push to main,
+  # the nightly schedule, and manual dispatch -- never on pull_request runs.
+  e2e-gitlab:
+    name: e2e gitlab
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      COMPOSE_FILE: tests/e2e/ci/docker-compose.gitlab.yaml
+      GITLAB_ROOT_PASSWORD: steward-e2e-root-pw
+      RUNNER_CONFIG_DIR: ${{ github.workspace }}/.gitlab-runner-e2e
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: python -m pip install -e . "pytest>=8,<9"
+      - name: Start GitLab CE and wait for readiness
+        run: docker compose up -d --wait gitlab
+      - name: Provision root/writer tokens, group, project, and runner
+        run: tests/e2e/ci/provision-gitlab.sh >> "$GITHUB_ENV"
+      - name: Start the shell runner
+        run: docker compose up -d --wait runner || docker compose up -d runner
+      - name: Test
+        env:
+          STEWARD_RUN_PROVIDER_E2E: "1"
+          PYTHONPATH: src
+        run: python -m pytest tests/e2e/test_live_providers.py -q -k gitlab
+      - name: Tear down
+        if: always()
+        run: docker compose down -v --remove-orphans || true
+
+  # Real GitHub: needs a dedicated private test repository and a repo-scoped
+  # PAT, both supplied by the repository owner as a variable and a secret.
+  # Runs only on push to main / schedule / dispatch (never on PR runs).
+  e2e-github:
+    name: e2e github
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: python -m pip install -e . "pytest>=8,<9"
+      - name: Check the owner configured the E2E repository and token
+        id: gate
+        continue-on-error: true
+        env:
+          TOKEN: ${{ secrets.STEWARD_E2E_GITHUB_TOKEN }}
+          REPO: ${{ vars.STEWARD_E2E_GITHUB_REPO }}
+        run: test -n "${TOKEN}" && test -n "${REPO}"
+      - name: Test
+        if: steps.gate.outcome == 'success'
+        env:
+          STEWARD_RUN_PROVIDER_E2E: "1"
+          PYTHONPATH: src
+          GITHUB_TOKEN: ${{ secrets.STEWARD_E2E_GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.STEWARD_E2E_GITHUB_TOKEN }}
+          STEWARD_E2E_GITHUB_REPO: ${{ vars.STEWARD_E2E_GITHUB_REPO }}
+        run: python -m pytest tests/e2e/test_live_providers.py -q -k github
+      - name: Not configured
+        if: steps.gate.outcome != 'success'
+        run: >-
+          echo "::warning title=e2e github skipped::Set the repository secret
+          STEWARD_E2E_GITHUB_TOKEN (repo-scoped PAT) and the variable
+          STEWARD_E2E_GITHUB_REPO (dedicated private test repository) to run the
+          GitHub live-provider E2E leg."

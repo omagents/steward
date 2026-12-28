@@ -128,6 +128,32 @@ STEWARD_RUN_PROVIDER_E2E=1 .omagents/venv/bin/python -m pytest tests/e2e/test_li
 {"ok": true, "results": [{"provider": "gitea", "checks": "pass"}]}
 ```
 
+## 在 GitHub Actions 中运行
+
+`.github/workflows/ci.yml` 把上述流程拆成独立作业，provisioning 脚本在 `tests/e2e/ci/`：
+
+| 作业 | 触发 | 内容 | 需要准备 |
+|---|---|---|---|
+| `test` | push / PR / 定时 / 手动 | 离线单元与契约测试，Python 3.12 与 3.13，PostgreSQL 16 service 容器 | 无 |
+| `sandbox` | 同上 | 用生产 `containers/worker/Containerfile` 构建 worker 镜像（`PI_VERSION` 在工作流中固定），运行真实 rootless podman 集成测试 | 无 |
+| `e2e-gitea` | 同上 | Gitea 1.22.6 service 容器 + `provision-gitea.sh`（安装表单、admin/writer 用户与令牌、私有仓库与协作者），然后运行 Gitea 腿 | 无 |
+| `e2e-gitlab` | **非 PR**（push main / 定时 / 手动） | `docker-compose.gitlab.yaml` 拉起 GitLab CE 17.5.2 与带 git 的 shell runner；`provision-gitlab.sh` 通过 API 创建 root/writer 令牌、group/project、runner（`run_untagged=true`） | 无 |
+| `e2e-github` | **非 PR** | 真实 GitHub 腿 | 仓库 secret `STEWARD_E2E_GITHUB_TOKEN`（仅限专用测试仓库的 PAT）+ 仓库变量 `STEWARD_E2E_GITHUB_REPO`（专用私有测试仓库，如 `duanhongyi/steward-e2e-20261228`）；未配置时该作业会以警告跳过 |
+
+两条非 PR 作业的原因是设计规范不变量 11：带 secret 的作业绝不暴露给 `steward/*` 分支或 bot 作者的 PR 运行；GitLab 腿因镜像体积与启动时间也只在这些事件运行。
+
+本地复现某个作业（例如 Gitea）：
+
+```bash
+podman run -d --rm --name steward-ci-gitea -p 127.0.0.1:3000:3000 \
+  -e GITEA__server__ROOT_URL=http://127.0.0.1:3000/ -e GITEA__server__HTTP_PORT=3000 \
+  -e GITEA__service__DISABLE_REGISTRATION=true -e GITEA__ssh__DISABLE_SSH=true \
+  docker.io/gitea/gitea:1.22.6
+tests/e2e/ci/provision-gitea.sh > /tmp/gitea.env
+set -a && . /tmp/gitea.env && set +a
+STEWARD_RUN_PROVIDER_E2E=1 PYTHONPATH=src python -m pytest tests/e2e/test_live_providers.py -q -k gitea
+```
+
 任何失败都必须视为 go/no-go 阻断，不得通过修改测试来隐藏 provider 协议差异。
 
 ## 清理

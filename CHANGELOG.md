@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- GitHub Actions CI (`.github/workflows/ci.yml`): unprivileged (`permissions: contents: read`, no secrets) pytest run on Python 3.12 and 3.13 with a PostgreSQL 16 service container so the PostgreSQL store tests execute instead of skipping. Real-podman sandbox and live-provider E2E tests remain environment-gated and skip on hosted runners.
+- GitHub Actions CI (`.github/workflows/ci.yml`): unprivileged (`permissions: contents: read`, no secrets on pull_request runs) pytest run on Python 3.12 and 3.13 with a PostgreSQL 16 service container so the PostgreSQL store tests execute instead of skipping; a real rootless-podman sandbox job built from the production worker Containerfile; and live-provider E2E jobs for disposable Gitea (service container), GitLab CE with a shell runner (docker compose), and GitHub (owner-configured secret, non-PR events only). Provisioning lives in `tests/e2e/ci/`.
 - Initial Steward MVP runtime: provider adapters, scoped model/OSV proxy, sandboxed Pi RPC workers, work-keyed SQLite/PostgreSQL storage, fail-closed Publisher, scanner/reconciler, maintenance/retro flows, orchestrator, CLI, systemd unit, and adversarial/unit test suites.
 - Review-driven hardening for provider protocol correctness, outbound payload neutralization, crash recovery, reset/adopt-head authorization, retry backoff, and proxy-token lifecycle.
 - Gated live-provider E2E harness for disposable Gitea/GitLab deployments and a private GitHub test repository, including a real GitLab shell-runner pipeline and GitHub Actions/log validation.

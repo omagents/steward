@@ -11,3 +11,5 @@ Quick run:
 STEWARD_E2E_PROVIDERS=gitea,gitlab,github \
 PYTHONPATH=src .omagents/venv/bin/python tests/e2e/live_provider_smoke.py
 ```
+
+In GitHub Actions, `.github/workflows/ci.yml` runs each provider leg as its own job; `ci/` holds the disposable-service provisioning (`provision-gitea.sh`, `provision-gitlab.sh`, `docker-compose.gitlab.yaml`). See `docs/runbooks/provider-e2e.md` → “在 GitHub Actions 中运行”.
