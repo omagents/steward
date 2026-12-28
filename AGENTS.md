@@ -107,7 +107,8 @@ steward/
 ├── .github/
 │   ├── CODE_OF_CONDUCT.md
 │   ├── ISSUE_TEMPLATE/
-│   └── PULL_REQUEST_TEMPLATE.md
+│   ├── PULL_REQUEST_TEMPLATE.md
+│   └── workflows/ci.yml     # Unprivileged dev CI: pytest on Python 3.12/3.13 with a PostgreSQL service
 ├── docs/
 │   ├── specs/2026-12-27-steward-design.md
 │   ├── plans/2026-12-27-steward-implementation.md
