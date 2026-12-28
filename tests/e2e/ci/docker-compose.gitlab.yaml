@@ -19,6 +19,12 @@ services:
       # external_url must be the URL the job VM uses: GitLab answers requests
       # whose Host does not match it with 404. The runner container reaches
       # GitLab through the compose network via its own url/clone_url instead.
+      #
+      # Only what the E2E harness needs is enabled: Rails (Puma/Workhorse/nginx),
+      # Sidekiq (MR diffs and head_pipeline association are async), Gitaly,
+      # PostgreSQL and Redis. Registry, the Kubernetes agent server, Pages, the
+      # Prometheus exporters/alertmanager, telemetry and the bundled runner are
+      # off, and the web processes run small.
       GITLAB_OMNIBUS_CONFIG: |
         external_url 'http://127.0.0.1:18080'
         nginx['listen_port'] = 80
@@ -26,7 +32,26 @@ services:
         # Readiness/health endpoints are IP-restricted (default 127.0.0.0/8);
         # from the job VM the request arrives via the docker bridge network.
         gitlab_rails['monitoring_whitelist'] = ['127.0.0.0/8', '172.16.0.0/12']
+        registry['enable'] = false
+        gitlab_kas['enable'] = false
+        gitlab_pages['enable'] = false
+        gitlab_runner['enable'] = false
         prometheus['enable'] = false
+        alertmanager['enable'] = false
+        node_exporter['enable'] = false
+        redis_exporter['enable'] = false
+        postgres_exporter['enable'] = false
+        gitlab_exporter['enable'] = false
+        sidekiq['metrics_enabled'] = false
+        puma['exporter_enabled'] = false
+        gitlab_rails['usage_ping_enabled'] = false
+        gitlab_rails['version_check_enabled'] = false
+        gitlab_rails['sentry_enabled'] = false
+        puma['worker_processes'] = 0
+        puma['min_threads'] = 1
+        puma['max_threads'] = 2
+        sidekiq['concurrency'] = 2
+        postgresql['shared_buffers'] = '256MB'
     ports:
       - "127.0.0.1:18080:80"
     healthcheck:
