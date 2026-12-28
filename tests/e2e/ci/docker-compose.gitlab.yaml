@@ -50,4 +50,5 @@ services:
       - apk add --no-cache git >/dev/null && exec gitlab-runner run --user gitlab-runner --config /etc/gitlab-runner/config.toml
     volumes:
       # Written by provision-gitlab.sh before this service starts.
-      - ${RUNNER_CONFIG_DIR:?required}:/etc/gitlab-runner:ro
+      # Writable: the runner persists its system id next to config.toml.
+      - ${RUNNER_CONFIG_DIR:?required}:/etc/gitlab-runner

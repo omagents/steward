@@ -238,7 +238,15 @@ def wait_gitlab_job(url: str, token: str, repo_path: str, head_sha: str, job_id:
                 if status == "success":
                     return
                 if status in {"failed", "canceled", "skipped"}:
-                    raise RuntimeError(f"GitLab job {job_id} ended with {status}: {job.get('web_url')} ({last})")
+                    trace = ""
+                    if status == "failed":
+                        trace_response = client.get(f"/projects/{encoded}/jobs/{job_id}/trace")
+                        if trace_response.status_code == 200:
+                            trace = trace_response.text[-2000:]
+                    raise RuntimeError(
+                        f"GitLab job {job_id} ended with {status}: {job.get('web_url')} ({last})\n"
+                        f"--- job trace (tail) ---\n{trace}"
+                    )
             time.sleep(5)
     raise RuntimeError(f"GitLab job {job_id} did not succeed within the deadline ({last})")
 
