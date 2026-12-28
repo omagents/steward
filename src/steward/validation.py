@@ -14,15 +14,11 @@ from steward.state import DEFAULT_PROTECTED_PATHS, protected_paths_touched
 
 _MARKER_RE = re.compile(r"<!--\s*steward:.*?-->", re.IGNORECASE | re.DOTALL)
 _UNCLOSED_PREFIX_RE = re.compile(r"<!--\s*steward:", re.IGNORECASE)
-_LOCKFILES = {
-    "go.sum",
-    "package-lock.json",
-    "yarn.lock",
-    "pnpm-lock.yaml",
-    "cargo.lock",
-    "poetry.lock",
-    "uv.lock",
-}
+from steward.dep_review import LOCKFILE_BASENAMES
+
+# One definition of "lockfile" for classification and publication guards
+# (spec §4.1). Compared casefolded, like the path basename it is matched against.
+_LOCKFILES = frozenset(name.casefold() for name in LOCKFILE_BASENAMES)
 
 
 @dataclass

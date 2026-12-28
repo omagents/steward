@@ -551,22 +551,19 @@ class GitLabProvider(SCMProvider):
 
     def get_file_at_ref(self, repo: RepoRef, path: str, ref: str, *, max_bytes: int = 1048576) -> bytes | None:
         encoded = "/".join(quote(segment, safe="") for segment in path.split("/"))
-        response = self._request(
+        response = self._http.stream_capped(
             "GET",
             self._p(repo, f"/repository/files/{encoded}/raw"),
             params={"ref": ref},
+            max_bytes=max_bytes,
             raise_for_status=False,
         )
         if response.status_code == 404:
             return None
-        if response.status_code >= 400:
+        if response.status_code != 200:
             self._http.raise_for_status(response)
-        data = response.content
-        if len(data) > max_bytes:
-            raise ProviderUnsupported(
-                f"file {path!r} at {ref} exceeds max_bytes ({len(data)} > {max_bytes})"
-            )
-        return data
+            raise ProviderUnsupported(f"GitLab file HTTP {response.status_code}")
+        return response.content
 
     def get_branch_head(self, repo: RepoRef, branch: str) -> str | None:
         response = self._request(

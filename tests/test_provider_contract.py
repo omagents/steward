@@ -265,7 +265,20 @@ def _file_route(kind: str):
                 return httpx.Response(
                     200, json={"content": base64.b64encode(_GO_MOD_BYTES).decode(), "encoding": "base64", "path": "go.mod"}
                 )
+            if kind == "github":
+                # Verified against the live GitHub API: the raw media type is served
+                # with this exact Content-Type, which contains the substring "json".
+                return httpx.Response(
+                    200, content=_GO_MOD_BYTES, headers={"Content-Type": "application/vnd.github.raw+json; charset=utf-8"}
+                )
             return httpx.Response(200, content=_GO_MOD_BYTES, headers={"Content-Type": "text/plain; charset=utf-8"})
+        if "object.bin" in path and kind == "github":
+            # 1-100 MiB files are only available as a JSON object with base64 content.
+            return httpx.Response(
+                200,
+                json={"encoding": "base64", "content": base64.b64encode(_GO_MOD_BYTES).decode(), "size": len(_GO_MOD_BYTES)},
+                headers={"Content-Type": "application/json; charset=utf-8"},
+            )
         return httpx.Response(404, json={"message": "unrouted file"})
 
     return handler
@@ -361,3 +374,8 @@ def test_dep_review_marker_recognised_with_kind_and_verdict():
             assert reviews[0]["kind"] == kind, (name, reviews[0])
             assert reviews[0]["head"] == "abc", (name, reviews[0])
             assert reviews[0]["verdict"] == verdict, (name, reviews[0])
+
+
+def test_get_file_at_ref_github_object_json_fallback_decodes_base64():
+    providers = make_file_providers()
+    assert providers["github"].get_file_at_ref(refs()["github"], "object.bin", "abc") == _GO_MOD_BYTES

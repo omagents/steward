@@ -5,6 +5,9 @@ import json
 import time
 from datetime import datetime, timezone
 from typing import Any, Mapping
+
+import httpx
+
 from urllib.parse import urljoin, urlparse
 
 import httpx
@@ -13,8 +16,13 @@ from steward.providers.base import (
     ProviderAuthError,
     ProviderError,
     ProviderRateLimitError,
+    ProviderUnsupported,
 )
 from steward.sanitize import sanitize_error
+
+
+class ResponseTooLarge(ProviderUnsupported):
+    """A streamed response body exceeded the caller's byte cap."""
 
 _SENSITIVE_HEADERS = {
     "authorization",
@@ -220,6 +228,52 @@ class HttpxClient:
 
     def get(self, url: str, **kwargs: Any) -> httpx.Response:
         return self.request("GET", url, **kwargs)
+
+    def stream_capped(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: Mapping[str, str] | None = None,
+        max_bytes: int,
+        raise_for_status: bool = True,
+        **kwargs: Any,
+    ) -> httpx.Response:
+        """Stream a body under a hard byte cap and return a buffered Response.
+
+        The body is never materialised beyond ``max_bytes``: a declared
+        Content-Length above the cap aborts before any body byte is read, and
+        an accumulated body above the cap aborts mid-stream. Both raise
+        ResponseTooLarge (a ProviderUnsupported) so adapters fail closed.
+        Non-200 responses are returned with an empty body; only their status
+        and headers are meaningful.
+        """
+        if max_bytes < 0:
+            raise ValueError("max_bytes must be non-negative")
+        with self._client.stream(method, url, headers=self._merged_headers(headers), **kwargs) as response:
+            status = response.status_code
+            if status != 200:
+                buffered = httpx.Response(
+                    status, headers=response.headers, content=b"", request=response.request
+                )
+                if raise_for_status:
+                    self._classify(buffered)
+                return buffered
+            declared = response.headers.get("Content-Length")
+            if declared is not None and declared.isdigit() and int(declared) > max_bytes:
+                raise ResponseTooLarge(
+                    f"response body exceeds max_bytes (declared {declared} > {max_bytes})"
+                )
+            chunks: list[bytes] = []
+            total = 0
+            for chunk in response.iter_bytes():
+                total += len(chunk)
+                if total > max_bytes:
+                    raise ResponseTooLarge(f"response body exceeds max_bytes (>{max_bytes})")
+                chunks.append(chunk)
+            return httpx.Response(
+                200, headers=response.headers, content=b"".join(chunks), request=response.request
+            )
 
     def post(self, url: str, **kwargs: Any) -> httpx.Response:
         return self.request("POST", url, **kwargs)

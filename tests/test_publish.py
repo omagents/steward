@@ -973,8 +973,13 @@ def test_dep_review_post_comment_false_stores_verdict_locally(tmp_path: Path):
         store.close()
 
 
-def test_dep_review_posts_one_comment_with_marker_and_is_idempotent(tmp_path: Path):
-    pub, provider, store, repo, ref = make_publisher(tmp_path, config=_dep_config(tmp_path))
+@pytest.mark.parametrize("provider_type", ["github", "gitea", "gitlab"])
+def test_dep_review_posts_one_comment_with_marker_and_is_idempotent(tmp_path: Path, provider_type: str):
+    provider = ProviderStub(
+        type_name=provider_type,
+        capabilities=frozenset({"server_enforced_review_head"}) if provider_type == "github" else frozenset(),
+    )
+    pub, provider, store, repo, ref = make_publisher(tmp_path, provider=provider, config=_dep_config(tmp_path))
     cr = _bot_cr()
     provider.cr_by_number[7] = cr
     ticket = _dep_ticket()
@@ -1072,6 +1077,10 @@ def test_ci_fix_lockfile_patch_rejected_like_security(tmp_path: Path):
         assert any("lockfile" in r for r in validate_patch_for_publication(patch, repo=repo, ticket_kind="security"))
         # issue kind is unchanged by this revision
         assert not any("lockfile" in r for r in validate_patch_for_publication(patch, repo=repo, ticket_kind="issue"))
+        # The guard uses the same lockfile definition as dependency classification (spec §4.1).
+        for name in ("npm-shrinkwrap.json", "Pipfile.lock", "gradle.lockfile", "pnpm-lock.yaml"):
+            reasons = validate_patch_for_publication(patch_for(name, "x"), repo=repo, ticket_kind="ci-fix")
+            assert any("lockfile" in r for r in reasons), name
     finally:
         store.close()
 
@@ -1088,3 +1097,8 @@ def test_parse_dep_review_output_maps_verdicts_and_never_approves():
     assert parse_dep_review_output('{"verdict":"compatible","summary":"x"}', forced_incompatible=True)[0] == "incompatible"
     assert parse_dep_review_output('{"verdict":"incompatible","summary":"x"}', forced_incompatible=True)[0] == "incompatible"
     assert parse_dep_review_output('{"verdict":"compatible","summary":"x"}', unverifiable=True)[0] == "unverifiable"
+    # Facts dominate the worker in both directions (spec §5.1).
+    assert parse_dep_review_output('{"verdict":"unverifiable","summary":"x"}', forced_incompatible=True)[0] == "incompatible"
+    assert parse_dep_review_output('{"verdict":"compatible","summary":"x"}', forced_unverifiable=True)[0] == "unverifiable"
+    # An unread/truncated input dominates a spurious alignment failure.
+    assert parse_dep_review_output('{"verdict":"compatible","summary":"x"}', forced_incompatible=True, unverifiable=True)[0] == "unverifiable"

@@ -167,7 +167,7 @@ Rules:
 | `dependency` | every changed path is a manifest or lockfile | `dep-review` |
 | `mixed` | manifest/lockfile changed and other paths changed, or a `package.json` change left the dependency blocks | `dep-review`; the verdict covers the whole diff |
 | `not-dependency` | no manifest or lockfile changed | no `dep-review`; the change request is subject to existing review rules only |
-| `unreviewable` | changed manifest paths exceed `max_manifest_paths`, or a manifest diff is binary | `dep-review` ticket ends `needs_human`; one notice comment when `post_comment` is `true` |
+| `unreviewable` | changed manifest paths exceed `max_manifest_paths`, or a manifest diff is binary | `dep-review` ticket records verdict `unverifiable` and ends `done`; one notice comment when `post_comment` is `true`. It is deliberately not `needs_human`: a human has nothing to reset, and a terminal `needs_human` would block every later head of the same change request |
 
 `mixed` is handled by `dep-review` so that a source change that accompanies an upgrade is judged together with the manifest change. It does not route to ordinary review, because the bot authors in `dependency_review.authors` are not in `allowed_authors` and ordinary review would not select them.
 
@@ -209,6 +209,8 @@ Constraint checks are deterministic, performed by daemon code before the worker 
 
 npm ranges are evaluated with node-semver semantics including the prerelease-tag rule, and the implementation pins one semver library so that prerelease comparisons such as `>=0.4.0-rc.1 <0.4.1-0` are reproducible. Go modules declare exact versions, so only alignment applies. Python, Rust, and Java manifests receive alignment checks only in Revision 1; range semantics for those ecosystems are out of scope.
 
+An `engines` entry for which no changed manifest declares both the engine key and the package is reported `not_applicable`: the rule had nothing to check for this change request, and the result neither forces nor blocks a verdict. A `check` result is therefore one of `pass`, `fail`, `unverifiable`, `not_applicable`.
+
 Peer checks cover only the repository's own manifests. Transitive peer dependencies declared inside a dependency's own manifest are not checked.
 
 ## 6. Execution flow
@@ -234,7 +236,7 @@ In `observe` mode no ticket is created; the scan reports candidates only, as the
 
 The key is stable for retries. A new head produces a new key; the previous ticket ends `superseded`.
 
-State transitions are the same as for `review`: `done` after the verdict is recorded (and posted, when `post_comment` is `true`), `needs_human` for `unreviewable` or when publication fails permanently, `superseded` when the head moved before publication.
+State transitions are the same as for `review`: `done` after the verdict is recorded (and posted, when `post_comment` is `true`), `needs_human` when publication fails permanently, `superseded` when the head moved before publication.
 
 ### 6.3 Publication
 

@@ -643,18 +643,24 @@ class GitHubProvider(SCMProvider):
 
     def get_file_at_ref(self, repo: RepoRef, path: str, ref: str, *, max_bytes: int = 1048576) -> bytes | None:
         encoded = "/".join(quote(segment, safe="") for segment in path.split("/"))
-        response = self._request(
+        response = self._http.stream_capped(
             "GET",
             f"{self._repo_path(repo)}/contents/{encoded}",
             params={"ref": ref},
             headers={"Accept": "application/vnd.github.raw+json"},
+            max_bytes=max_bytes,
             raise_for_status=False,
         )
         if response.status_code == 404:
             return None
-        if response.status_code >= 400:
+        if response.status_code != 200:
             self._http.raise_for_status(response)
-        if "json" in (response.headers.get("Content-Type") or "").lower():
+            raise ProviderUnsupported(f"GitHub contents HTTP {response.status_code}")
+        # The raw media type is "application/vnd.github.raw+json" (note: it
+        # contains "json"); only the object form is a JSON document. Decide on
+        # the exact media type, never on a substring.
+        media = (response.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if media == "application/json" or media.endswith("object+json"):
             payload = response.json()
             if not isinstance(payload, dict):
                 raise ProviderUnsupported("GitHub contents payload is not an object")
@@ -664,12 +670,12 @@ class GitHubProvider(SCMProvider):
                 data = base64.b64decode("".join(payload["content"].split()), validate=True)
             except (ValueError, binascii.Error) as exc:
                 raise ProviderUnsupported(f"GitHub contents payload is not valid base64: {exc}") from exc
+            if len(data) > max_bytes:
+                raise ProviderUnsupported(
+                    f"file {path!r} at {ref} exceeds max_bytes ({len(data)} > {max_bytes})"
+                )
         else:
             data = response.content
-        if len(data) > max_bytes:
-            raise ProviderUnsupported(
-                f"file {path!r} at {ref} exceeds max_bytes ({len(data)} > {max_bytes})"
-            )
         return data
 
     def get_change_request_diff(self, repo: RepoRef, number: int, *, max_bytes: int = 60000) -> DiffResult:

@@ -693,6 +693,8 @@ def test_cli_parser_supports_config_after_subcommand():
     args = parser.parse_args(["validate-config", "--config", "config/steward.example.yaml"])
     assert args.config == "config/steward.example.yaml"
     assert args.command == "validate-config"
+    # dep-review is a selectable scanner kind (spec §8).
+    assert parser.parse_args(["scan", "--config", "x.yaml", "--kind", "dep-review"]).kind == "dep-review"
 
 
 def test_retry_wait_result_sets_backoff_and_count(tmp_path: Path):
@@ -984,8 +986,12 @@ def test_dep_review_needs_human_never_schedules_label_notification(tmp_path: Pat
         ticket = store.list_tickets(kind="dep-review")[0]
         assert ticket.status == "needs_human"
         assert ticket.notification_pending is False
-        # A notification retry pass must not touch the provider for this kind.
+        # A notification retry pass must not touch the provider for this kind,
+        # even if a dep-review ticket somehow carries notification_pending=True.
+        flagged = replace(ticket, notification_pending=True)
+        store.update_cas(flagged, ticket.status)
         assert daemon._retry_pending_notifications() == []
+        assert store.get(ticket.work_key).notification_pending is False
         assert not [c for c in publisher.calls if c[0] in {"mark_needs_human", "cleanup_terminal"}]
     finally:
         daemon.close()

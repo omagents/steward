@@ -459,7 +459,12 @@ def _check_engines(
 
     if any(evaluation.satisfied is False for evaluation in evaluations):
         status = "fail"
-    elif not evaluations or unparsable or any(evaluation.satisfied is None for evaluation in evaluations):
+    elif not evaluations and not unparsable:
+        # No changed manifest declares both the engine key and the package: the
+        # rule has nothing to check for this change request. Neither forces
+        # nor blocks a verdict (spec §5.3).
+        status = "not_applicable"
+    elif unparsable or any(evaluation.satisfied is None for evaluation in evaluations):
         status = "unverifiable"
     else:
         status = "pass"

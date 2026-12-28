@@ -101,14 +101,17 @@ def parse_dep_review_output(
     text: str,
     *,
     forced_incompatible: bool = False,
+    forced_unverifiable: bool = False,
     unverifiable: bool = False,
 ) -> tuple[str, str, list[ReviewComment]]:
     """Parse a dependency-review worker reply into (verdict, summary, findings).
 
     The verdict is one of compatible / incompatible / unverifiable. Anything
-    else, including approve and request_changes, is unverifiable. A failed
-    deterministic check forces incompatible; an unverifiable input forces
-    unverifiable. The worker can never upgrade a verdict past the facts.
+    else, including approve and request_changes, is unverifiable. Facts
+    dominate the worker in both directions (spec §5.1): an unreadable or
+    truncated input forces unverifiable; otherwise any failed deterministic
+    check forces incompatible, and any unverifiable check bars compatible.
+    The worker can never move a verdict past the facts.
     """
     import json
 
@@ -123,8 +126,10 @@ def parse_dep_review_output(
         verdict = "unverifiable"
     if unverifiable:
         verdict = "unverifiable"
-    elif forced_incompatible and verdict == "compatible":
+    elif forced_incompatible:
         verdict = "incompatible"
+    elif forced_unverifiable and verdict == "compatible":
+        verdict = "unverifiable"
     summary = str(payload.get("summary") or "")
     comments: list[ReviewComment] = []
     findings = payload.get("findings")
@@ -1687,9 +1692,10 @@ class Publisher:
             server_enforced = "server_enforced_review_head" in getattr(
                 self.provider, "capabilities", frozenset()
             )
-            final_body = self._sanitize_text(
-                f"{body.rstrip()}\n\n{marker}", expected_marker=marker if server_enforced else None
-            )
+            # The sanitizer strips every Steward marker unless the expected one
+            # is named; name it on every provider so the verdict comment always
+            # ends with the dep-review marker (idempotency and recovery, spec §8).
+            final_body = self._sanitize_text(f"{body.rstrip()}\n\n{marker}", expected_marker=marker)
             if not dep.post_comment:
                 self._update_ticket(
                     ticket,

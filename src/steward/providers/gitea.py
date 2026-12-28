@@ -488,19 +488,22 @@ class GiteaProvider(SCMProvider):
 
     def get_file_at_ref(self, repo: RepoRef, path: str, ref: str, *, max_bytes: int = 1048576) -> bytes | None:
         encoded = "/".join(quote(segment, safe="") for segment in path.split("/"))
-        response = self._request(
+        response = self._http.stream_capped(
             "GET",
             f"{self._repo_path(repo)}/contents/{encoded}",
             params={"ref": ref},
+            max_bytes=max_bytes,
             raise_for_status=False,
         )
         if response.status_code == 404:
             return None
-        if response.status_code >= 400:
+        if response.status_code != 200:
             self._http.raise_for_status(response)
+            raise ProviderUnsupported(f"Gitea contents HTTP {response.status_code}")
         payload = response.json()
         if isinstance(payload, list):
-            payload = payload[0] if payload else None
+            # A directory listing, not a file entry: reject rather than guess.
+            raise ProviderUnsupported("Gitea contents path is a directory, not a file")
         if not isinstance(payload, dict):
             raise ProviderUnsupported("Gitea contents payload is not a file entry")
         encoding = str(payload.get("encoding") or "").lower()

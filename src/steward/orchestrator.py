@@ -749,6 +749,11 @@ class StewardDaemon:
         for ticket in self.store.list_tickets():
             if not ticket.notification_pending:
                 continue
+            if ticket.kind == "dep-review":
+                # dep-review never adds or removes labels (spec §6.3); a stale
+                # flag on this kind is cleared locally, never acted on.
+                self.store.update_cas(replace(ticket, notification_pending=False), ticket.status)
+                continue
             if kinds is not None and ticket.kind not in kinds and ticket.origin_kind not in kinds:
                 continue
             try:
@@ -1252,6 +1257,7 @@ class StewardDaemon:
         )
         checks = check_alignment(manifests, dep.groups) + check_constraints(manifests, dep.groups)
         forced_incompatible = any(check.status == "fail" for check in checks)
+        forced_unverifiable = any(check.status == "unverifiable" for check in checks)
         facts_unverifiable = bool(read_errors) or diff_truncated or classification.classification == Classification.UNREVIEWABLE
         ticket = self.store.update(
             replace(
@@ -1308,7 +1314,10 @@ class StewardDaemon:
             return PublishResult(PublishOutcome.needs_human, "dep-review worker failed")
         text_output = _worker_output_text(result.stdout_path)
         verdict, summary, findings = parse_dep_review_output(
-            text_output, forced_incompatible=forced_incompatible, unverifiable=facts_unverifiable
+            text_output,
+            forced_incompatible=forced_incompatible,
+            forced_unverifiable=forced_unverifiable,
+            unverifiable=facts_unverifiable,
         )
         body = summary or text_output[:4000]
         if findings:

@@ -481,13 +481,15 @@ def test_engines_is_unverifiable_when_the_resolved_version_is_not_valid_semver()
     assert "workspace:*" in results[0].detail
 
 
-def test_engines_is_unverifiable_when_no_manifest_declares_both_key_and_package() -> None:
+def test_engines_is_not_applicable_when_no_manifest_declares_both_key_and_package() -> None:
+    # The engine rule has nothing to check for this change request; it neither
+    # forces nor blocks a verdict (review finding #6c, spec §5.3).
     manifest = package_json(dependencies={"other": "1.0.0"}, engines={"dsh": DSH_ENGINE_RANGE})
 
     results = engines_results({"packages/dsh/package.json": manifest})
 
     assert len(results) == 1
-    assert (results[0].check, results[0].status) == ("engines", "unverifiable")
+    assert (results[0].check, results[0].status) == ("engines", "not_applicable")
     assert "engines.dsh" in results[0].detail
     assert DSH_PKG in results[0].detail
 
@@ -623,3 +625,4 @@ def test_constraints_treat_a_recursion_bomb_package_json_as_unparsable() -> None
         ("engines", "unverifiable"),
         ("peer", "unverifiable"),
     ]
+

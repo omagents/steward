@@ -321,6 +321,9 @@ def cmd_ticket_list(args: argparse.Namespace) -> int:
         label = ticket.status
         if ticket.kind == "security" and (ticket.payload or {}).get("triage_only"):
             label += " triage-only (lockfile update required)"
+        if ticket.kind == "dep-review":
+            verdict = (ticket.payload or {}).get("verdict")
+            label += f" verdict={verdict or '-'} head={ticket.head_sha or '-'}"
         print(
             f"{ticket.work_key}\t{ticket.kind}\t{ticket.status}\t{ticket.status}\t"
             f"attempt={ticket.attempt}\treset={ticket.reset_generation}\t{label}"
@@ -726,7 +729,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("scan")
     _add_config_arg(p)
     p.add_argument("--once", action="store_true")
-    p.add_argument("--kind", choices=["issue", "reply", "ci-fix", "ready", "review", "janitor", "security", "retro"])
+    p.add_argument("--kind", choices=["issue", "reply", "ci-fix", "ready", "review", "dep-review", "janitor", "security", "retro"])
     p.set_defaults(func=cmd_scan)
 
     p = sub.add_parser("run")
