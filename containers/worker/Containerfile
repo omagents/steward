@@ -5,9 +5,10 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends git socat ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-# Pi version and toolchain are pinned at image build time by the deployment.
-ARG PI_VERSION=0.1.0-pinned
-RUN npm install -g "@mariozechner/pi@${PI_VERSION}" \
+# Pi is the pi-coding-agent package (binary `pi`). The version is pinned at
+# image build time; deployments pin the resulting image by digest.
+ARG PI_VERSION=1.12.0
+RUN npm install -g "@earendil-works/pi-coding-agent@${PI_VERSION}" \
     && pi --version
 
 RUN useradd -u 10001 -m -d /run/steward/home steward-worker

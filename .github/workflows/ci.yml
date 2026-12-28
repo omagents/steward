@@ -64,7 +64,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
-      PI_VERSION: "0.70.6" # pinned for CI; deployments pin by digest
+      PI_VERSION: "1.12.0" # the version the RPC flags were verified against; deployments pin by digest
       STEWARD_TEST_WORKER_IMAGE: localhost/steward-test-worker:ci
     steps:
       - uses: actions/checkout@v7
@@ -142,6 +142,9 @@ jobs:
         run: python -m pip install -e . "pytest>=8,<9"
       - name: Start GitLab CE and wait for readiness
         run: docker compose up -d --wait gitlab
+      - name: GitLab startup logs (on failure)
+        if: failure()
+        run: docker compose logs --tail 300 gitlab || true
       - name: Provision root/writer tokens, group, project, and runner
         run: tests/e2e/ci/provision-gitlab.sh >> "$GITHUB_ENV"
       - name: Start the shell runner

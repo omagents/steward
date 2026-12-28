@@ -64,22 +64,28 @@ def test_real_git_and_podman_sandbox_isolation_and_extraction(tmp_path: Path):
     )
     assert proc.returncode == 0, proc.stderr
 
-    network_probe = subprocess.run(
+    # The probe must rely only on what the production worker image guarantees.
+    # That image is node-based (containers/worker/Containerfile) and carries no
+    # python, so the direct-egress check uses node's net module.
+    probe_js = "\n".join(
         [
-            "podman", "run", "--rm", "--network=none", image,
-            "python3", "-c",
-            (
-                "import socket\n"
-                "failures = []\n"
-                "for host, port in [('1.1.1.1', 443), ('127.0.0.1', 9)]:\n"
-                "    try:\n"
-                "        socket.create_connection((host, port), timeout=2).close()\n"
-                "    except OSError:\n"
-                "        failures.append(host)\n"
-                "assert len(failures) == 2, failures\n"
-                "print('DIRECT_EGRESS_BLOCKED')"
-            ),
-        ],
+            "const net = require('net');",
+            "const targets = [['1.1.1.1', 443], ['127.0.0.1', 9]];",
+            "let blocked = 0;",
+            "for (const [host, port] of targets) {",
+            "  const s = net.connect({ host, port, timeout: 2000 });",
+            "  let settled = false;",
+            "  const fail = (why) => { console.error('DIRECT_EGRESS_REACHED ' + host + ' ' + why); process.exit(1); };",
+            "  const done = () => { if (!settled) { settled = true; if (++blocked === targets.length) { console.log('DIRECT_EGRESS_BLOCKED'); process.exit(0); } } };",
+            "  s.on('connect', () => fail('connected'));",
+            "  s.on('timeout', () => s.destroy());",
+            "  s.on('error', done);",
+            "  s.on('close', done);",
+            "}",
+        ]
+    )
+    network_probe = subprocess.run(
+        ["podman", "run", "--rm", "--network=none", image, "node", "-e", probe_js],
         capture_output=True,
         text=True,
     )
