@@ -12,7 +12,7 @@ from typing import Any, Sequence
 
 import pytest
 
-from steward.config import AgentConfig, Config, EgressProxyConfig, LabelConfig, ProviderConfig, RepoConfig, RetroConfig, SecurityConfig, ServerConfig, StorageConfig
+from steward.config import AgentConfig, Config, DependencyReviewConfig, EgressProxyConfig, LabelConfig, ProviderConfig, RepoConfig, RetroConfig, SecurityConfig, ServerConfig, StorageConfig
 from steward.models import (
     ChangeRequest,
     Check,
@@ -914,3 +914,177 @@ def test_repo_custom_protected_paths_are_enforced(tmp_path: Path):
     cfg = make_config(tmp_path, {"protected_paths": ("vendor/locked/**",)})
     patch = patch_for("vendor/locked/file.py", "x")
     assert validate_patch_for_publication(patch, repo=cfg.repos[0], ticket_kind="issue", secrets=())
+
+
+# --- dependency-update review publication (dep-review spec §6.3, §6.5, §7) ---
+
+
+def _dep_config(tmp_path: Path, *, post_comment: bool = True) -> Config:
+    return make_config(
+        tmp_path,
+        {
+            "dependency_review": DependencyReviewConfig(
+                authors="upgrade-bots", bot_logins=("dependabot[bot]",), post_comment=post_comment
+            )
+        },
+    )
+
+
+def _bot_cr(number: int = 7, head: str = "h1", author: str = "dependabot[bot]", is_fork: bool = False) -> ChangeRequest:
+    return ChangeRequest(
+        number, "bump k8s.io/api", "", "open", False, "dependabot/k8s-1", "main", head,
+        is_fork=is_fork, author=author,
+    )
+
+
+def _dep_ticket(head: str = "h1", number: int = 7, **kw) -> Ticket:
+    return make_ticket(
+        work_key=f"dep-review:p:github.com/o/r:{number}:{head}",
+        kind="dep-review",
+        number=number,
+        cr_number=number,
+        source_branch="dependabot/k8s-1",
+        head_sha=head,
+        status="running",
+        payload={"classification": "dependency", "manifest_paths": ["go.mod"], "expected_head_sha": head},
+        **kw,
+    )
+
+
+def _label_calls(provider: ProviderStub) -> list[tuple]:
+    return [c for c in provider.calls if c[0].endswith("_change_request_label")]
+
+
+def test_dep_review_post_comment_false_stores_verdict_locally(tmp_path: Path):
+    pub, provider, store, repo, ref = make_publisher(tmp_path, config=_dep_config(tmp_path, post_comment=False))
+    cr = _bot_cr()
+    provider.cr_by_number[7] = cr
+    ticket = _dep_ticket()
+    try:
+        store.claim(ticket)
+        result = pub.finalize_dep_review(ticket, verdict="incompatible", body="k8s.io/apimachinery stays at v0.37.2", cr=cr)
+        assert result.outcome == PublishOutcome.done
+        assert provider.calls == []
+        stored = store.get(ticket.work_key)
+        assert stored is not None
+        assert stored.payload["verdict"] == "incompatible"
+        assert stored.payload["dep_review_body"]
+    finally:
+        store.close()
+
+
+def test_dep_review_posts_one_comment_with_marker_and_is_idempotent(tmp_path: Path):
+    pub, provider, store, repo, ref = make_publisher(tmp_path, config=_dep_config(tmp_path))
+    cr = _bot_cr()
+    provider.cr_by_number[7] = cr
+    ticket = _dep_ticket()
+    try:
+        result = pub.finalize_dep_review(ticket, verdict="incompatible", body="alignment failed: k8s.io/api v0.37.4, others v0.37.3", cr=cr)
+        assert result.outcome == PublishOutcome.done
+        submits = [c for c in provider.calls if c[0] == "submit_change_request_review"]
+        assert len(submits) == 1
+        body = submits[0][2]
+        assert body.rstrip().endswith("<!-- steward:dep-review head=h1 verdict=incompatible -->")
+        assert "approve" not in body.lower() or "never approve" in body.lower()
+        assert _label_calls(provider) == []
+        # The provider now holds the review; a retry must not write again.
+        provider.reviews[7] = [{"author": "steward-bot", "head": "h1", "kind": "dep-review", "verdict": "incompatible", "body": body}]
+        again = pub.finalize_dep_review(ticket, verdict="incompatible", body="same", cr=cr)
+        assert again.outcome == PublishOutcome.done
+        assert len([c for c in provider.calls if c[0] == "submit_change_request_review"]) == 1
+        assert _label_calls(provider) == []
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("provider_type", ["gitea", "gitlab"])
+def test_dep_review_head_moved_on_gitea_gitlab_is_superseded(tmp_path: Path, provider_type: str):
+    provider = ProviderStub(type_name=provider_type, capabilities=frozenset())
+    pub, provider, store, repo, ref = make_publisher(tmp_path, provider=provider, config=_dep_config(tmp_path))
+    cr = _bot_cr()
+    provider.cr_by_number[7] = cr
+    provider.submit_review_mutates_head_to = "h2"
+    ticket = _dep_ticket()
+    try:
+        result = pub.finalize_dep_review(ticket, verdict="compatible", body="ok", cr=cr)
+        assert result.outcome == PublishOutcome.superseded
+        notes = [c for c in provider.calls if c[0] == "post_change_request_comment"]
+        assert len(notes) == 1 and "superseded" in notes[0][2]
+        assert _label_calls(provider) == []
+    finally:
+        store.close()
+
+
+def test_dep_review_github_422_is_needs_human_without_stale_post(tmp_path: Path):
+    pub, provider, store, repo, ref = make_publisher(tmp_path, config=_dep_config(tmp_path))
+    cr = _bot_cr()
+    provider.cr_by_number[7] = cr
+    exc = ProviderError("commit_id is not the head")
+    exc.status_code = 422  # type: ignore[attr-defined]
+    provider.raise_on["submit_change_request_review"] = exc
+    ticket = _dep_ticket()
+    try:
+        result = pub.finalize_dep_review(ticket, verdict="compatible", body="ok", cr=cr)
+        assert result.outcome == PublishOutcome.needs_human
+        assert not [c for c in provider.calls if c[0] == "post_change_request_comment"]
+        assert _label_calls(provider) == []
+    finally:
+        store.close()
+
+
+def test_dep_review_rejects_non_bot_author_fork_and_stale_head_without_writes(tmp_path: Path):
+    pub, provider, store, repo, ref = make_publisher(tmp_path, config=_dep_config(tmp_path))
+    ticket = _dep_ticket()
+    try:
+        # A non-bot author at publication time is a scanner/validator disagreement: needs_human.
+        provider.cr_by_number[7] = _bot_cr(author="alice")
+        assert pub.finalize_dep_review(ticket, verdict="compatible", body="x", cr=None).outcome == PublishOutcome.needs_human
+        # Forks and moved heads follow the established review semantics: superseded, resettable, no write.
+        provider.cr_by_number[7] = _bot_cr(is_fork=True)
+        assert pub.finalize_dep_review(ticket, verdict="compatible", body="x", cr=None).outcome == PublishOutcome.superseded
+        provider.cr_by_number[7] = _bot_cr(head="h2")
+        assert pub.finalize_dep_review(ticket, verdict="compatible", body="x", cr=None).outcome == PublishOutcome.superseded
+        assert provider.calls == []
+    finally:
+        store.close()
+
+
+def test_dep_review_never_maps_to_approve_and_rejects_unknown_verdict(tmp_path: Path):
+    pub, provider, store, repo, ref = make_publisher(tmp_path, config=_dep_config(tmp_path))
+    cr = _bot_cr()
+    provider.cr_by_number[7] = cr
+    try:
+        for bad in ("approve", "comment", "request_changes", ""):
+            result = pub.finalize_dep_review(_dep_ticket(), verdict=bad, body="x", cr=cr)
+            assert result.outcome == PublishOutcome.needs_human, bad
+        assert not [c for c in provider.calls if c[0] == "submit_change_request_review"]
+    finally:
+        store.close()
+
+
+def test_ci_fix_lockfile_patch_rejected_like_security(tmp_path: Path):
+    pub, provider, store, repo, ref = make_publisher(tmp_path)
+    try:
+        patch = patch_for("go.sum", "k8s.io/api v0.37.4 h1:AAAA")
+        reasons = validate_patch_for_publication(patch, repo=repo, ticket_kind="ci-fix")
+        assert any("lockfile" in r for r in reasons), reasons
+        # security keeps its existing behaviour
+        assert any("lockfile" in r for r in validate_patch_for_publication(patch, repo=repo, ticket_kind="security"))
+        # issue kind is unchanged by this revision
+        assert not any("lockfile" in r for r in validate_patch_for_publication(patch, repo=repo, ticket_kind="issue"))
+    finally:
+        store.close()
+
+
+def test_parse_dep_review_output_maps_verdicts_and_never_approves():
+    from steward.publish import parse_dep_review_output
+
+    ok = '{"verdict":"compatible","summary":"aligned","findings":[{"path":"go.mod","line":3,"severity":"info","body":"ok"}]}'
+    verdict, summary, findings = parse_dep_review_output(ok)
+    assert (verdict, summary) == ("compatible", "aligned") and len(findings) == 1
+    assert parse_dep_review_output('{"verdict":"approve","summary":"x"}')[0] == "unverifiable"
+    assert parse_dep_review_output('{"verdict":"request_changes","summary":"x"}')[0] == "unverifiable"
+    assert parse_dep_review_output("not json")[0] == "unverifiable"
+    assert parse_dep_review_output('{"verdict":"compatible","summary":"x"}', forced_incompatible=True)[0] == "incompatible"
+    assert parse_dep_review_output('{"verdict":"incompatible","summary":"x"}', forced_incompatible=True)[0] == "incompatible"
+    assert parse_dep_review_output('{"verdict":"compatible","summary":"x"}', unverifiable=True)[0] == "unverifiable"

@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from steward.config import Config, ProviderConfig, RepoConfig
+from steward.dep_review import Classification, check_alignment, check_constraints, classify_change_request
 from steward.gitops import daemon_git_env
 from steward.maintenance import (
     collect_janitor_candidates,
@@ -33,7 +34,7 @@ from steward.prompts import (
 from steward.providers.base import ProviderError, ProviderRateLimitError, ProviderUnsupported
 from steward.providers.base import build_worker_env, write_pi_models_config
 from steward.providers.registry import build_repo_ref, create_provider
-from steward.publish import PublishResult, Publisher, parse_review_output
+from steward.publish import PublishResult, Publisher, parse_dep_review_output, parse_review_output
 from steward.reconcile import (
     reconcile_waiting_ci,
     run_due_retry_wait,
@@ -794,7 +795,7 @@ class StewardDaemon:
 
     def _ticket_from_item(self, item: ScanItem, repo: RepoConfig) -> Ticket:
         payload = {**item.finding, "request_id": item.request_id, "period": item.period}
-        cr_number = item.number if item.kind in {"ci-fix", "ready", "review"} else None
+        cr_number = item.number if item.kind in {"ci-fix", "ready", "review", "dep-review"} else None
         return Ticket(
             work_key=item.work_key,
             provider=item.provider,
@@ -962,7 +963,7 @@ class StewardDaemon:
                 pass
 
         workspaces = self._workspace_manager(repo, provider, ref)
-        if ticket.kind == "review":
+        if ticket.kind in {"review", "dep-review"}:
             workspace = workspaces.prepare_empty_workspace(ticket.work_key) if hasattr(workspaces, "prepare_empty_workspace") else workspaces.prepare_workspace(ticket, repo, "", "main")
         else:
             base_branch = ticket.target_branch or "main"
@@ -1030,6 +1031,8 @@ class StewardDaemon:
                         proxy_token = None
 
         try:
+            if ticket.kind == "dep-review":
+                return self._execute_dep_review(ticket, repo, provider, ref, publisher, workspace, run_worker, worker_env)
             if ticket.kind == "review":
                 cr_number = ticket.cr_number or item.number
                 cr = provider.get_change_request(ref, cr_number)
@@ -1205,6 +1208,115 @@ class StewardDaemon:
                     workspaces.cleanup_workspace(workspace)
             except Exception:
                 pass
+
+    def _execute_dep_review(
+        self,
+        ticket: Ticket,
+        repo: RepoConfig,
+        provider: Any,
+        ref: RepoRef,
+        publisher: Any,
+        workspace: Any,
+        run_worker: Any,
+        worker_env: dict[str, str],
+    ) -> PublishResult:
+        """Run one dependency-update compatibility review (spec §6).
+
+        Classification is recomputed here from the changed files plus base/head
+        ``package.json`` text, the manifests are read at the ticket head, and the
+        deterministic checks run before the worker sees anything. A failed check
+        forces ``incompatible``; a lockfile-only change short-circuits without a
+        model call.
+        """
+        dep = repo.dependency_review
+        if dep is None:
+            return PublishResult(PublishOutcome.needs_human, "dependency review is not enabled for this repository")
+        cr_number = ticket.cr_number
+        if cr_number is None:
+            return PublishResult(PublishOutcome.needs_human, "dep-review ticket missing change request")
+        cr = provider.get_change_request(ref, cr_number)
+        diff = provider.get_change_request_diff(ref, cr_number, max_bytes=2_000_000)
+        diff_budget = max(0, repo.max_prompt_bytes - 8192)
+        diff_text, diff_truncated = trim_utf8_bytes(diff.text, diff_budget)
+        changed_paths = [changed.path for changed in provider.get_change_request_files(ref, cr_number)]
+        confined = _dep_package_json_confined(provider, ref, cr, changed_paths, dep.max_manifest_bytes)
+        classification = classify_change_request(
+            changed_paths,
+            manifest_paths_diff=confined,
+            max_manifest_paths=dep.max_manifest_paths,
+        )
+        if classification.classification == Classification.NOT_DEPENDENCY:
+            return PublishResult(PublishOutcome.superseded, "change request is not a dependency update")
+        manifests, read_errors = _dep_fetch_manifests(
+            provider, ref, classification.manifest_paths, cr.head_sha, dep.max_manifest_bytes
+        )
+        checks = check_alignment(manifests, dep.groups) + check_constraints(manifests, dep.groups)
+        forced_incompatible = any(check.status == "fail" for check in checks)
+        facts_unverifiable = bool(read_errors) or diff_truncated or classification.classification == Classification.UNREVIEWABLE
+        ticket = self.store.update(
+            replace(
+                ticket,
+                payload={
+                    **(ticket.payload or {}),
+                    "classification": classification.classification.value,
+                    "manifest_paths": list(classification.manifest_paths),
+                    "check_results": [_dep_check_dict(check) for check in checks],
+                    "read_errors": read_errors,
+                    "diff_truncated": diff_truncated,
+                },
+            )
+        ) or ticket
+        if classification.classification == Classification.UNREVIEWABLE:
+            return publisher.finalize_dep_review(
+                ticket, verdict="unverifiable", body=f"unverifiable: {classification.reason}", cr=cr
+            )
+        if not classification.manifest_paths:
+            return publisher.finalize_dep_review(
+                ticket,
+                verdict="unverifiable",
+                body=(
+                    "unverifiable: no manifest changed; a lockfile-only update carries no version "
+                    "evidence to review."
+                ),
+                cr=cr,
+            )
+        values = {
+            "repo_url": repo.url,
+            "cr_number": str(cr_number),
+            "head_sha": cr.head_sha,
+            "classification": classification.classification.value,
+            "manifest_paths": "\n".join(f"- {path}" for path in classification.manifest_paths),
+            "check_results": _dep_render_checks(checks, read_errors),
+            "constraints": _dep_render_constraints(dep),
+            "diff": diff_text,
+            "memory": "",
+        }
+        prompt = render_with_memory(
+            load_template("dep_review.md"),
+            values,
+            TEMPLATE_REQUIRED["dep_review.md"],
+            store=self.store,
+            repo_key=repo.key,
+            query=f"dep-review {repo.key}",
+            max_prompt_bytes=repo.max_prompt_bytes,
+        )
+        artifact_dir = Path(workspace) / "artifacts"
+        result = run_worker(workspace, prompt, artifact_dir, read_only=True, env=worker_env)
+        if result.budget_exceeded:
+            return PublishResult(PublishOutcome.needs_human, "worker budget exceeded")
+        if result.timed_out or result.exit_code != 0:
+            return PublishResult(PublishOutcome.needs_human, "dep-review worker failed")
+        text_output = _worker_output_text(result.stdout_path)
+        verdict, summary, findings = parse_dep_review_output(
+            text_output, forced_incompatible=forced_incompatible, unverifiable=facts_unverifiable
+        )
+        body = summary or text_output[:4000]
+        if findings:
+            lines = [body, "", "Findings:"]
+            for finding in findings:
+                lines.append(f"- {finding.path}:{finding.line} [{finding.severity}] {finding.body}")
+            body = "\n".join(lines)
+        return publisher.finalize_dep_review(ticket, verdict=verdict, body=body, cr=cr)
 
     def _discover_security_and_janitor(self, summary: RunSummary, *, kinds: set[str] | None = None) -> None:
         if kinds is not None and not ({"security", "janitor"} & kinds):
@@ -1410,7 +1522,10 @@ class StewardDaemon:
                             next_retry_at=_iso_time(time.time() + delay),
                         )
                 if status is not None:
-                    notification_pending = latest.notification_pending or outcome == "needs_human"
+                    # dep-review never schedules label notifications (spec §6.3).
+                    notification_pending = (
+                        latest.notification_pending or outcome == "needs_human"
+                    ) and ticket.kind != "dep-review"
                     self.store.update(replace(latest, status=status.value, notification_pending=notification_pending))
                 self.store.finish_run(
                     run_id,
@@ -1514,6 +1629,111 @@ class StewardDaemon:
 
 def _iso_time(timestamp: float) -> str:
     return datetime.fromtimestamp(timestamp, timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+
+_DEP_JSON_BLOCKS = frozenset(
+    {"dependencies", "devDependencies", "optionalDependencies", "peerDependencies", "engines", "overrides"}
+)
+
+
+def _dep_package_json_confined(
+    provider: Any,
+    ref: RepoRef,
+    cr: Any,
+    changed_paths: list[str],
+    max_bytes: int,
+) -> dict[str, bool]:
+    """Decide per changed package.json whether only dependency blocks changed.
+
+    Compares top-level keys between the file at the target-branch head (base)
+    and at the change-request head. Any unparseable or missing side counts as
+    not confined, which only widens the review (mixed), never narrows it.
+    """
+    result: dict[str, bool] = {}
+    json_paths = [
+        path for path in changed_paths if path.replace("\\", "/").rsplit("/", 1)[-1] == "package.json"
+    ]
+    if not json_paths:
+        return result
+    try:
+        base_sha = provider.get_branch_head(ref, cr.target_branch)
+    except ProviderError:
+        base_sha = None
+    for path in json_paths:
+        result[path] = False
+        if not base_sha:
+            continue
+        try:
+            head_bytes = provider.get_file_at_ref(ref, path, cr.head_sha, max_bytes=max_bytes)
+            base_bytes = provider.get_file_at_ref(ref, path, base_sha, max_bytes=max_bytes)
+        except (ProviderError, ProviderUnsupported):
+            continue
+        if head_bytes is None or base_bytes is None:
+            continue
+        try:
+            head = json.loads(head_bytes.decode("utf-8"))
+            base = json.loads(base_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            continue
+        if not isinstance(head, dict) or not isinstance(base, dict):
+            continue
+        differing = {key for key in set(head) | set(base) if head.get(key) != base.get(key)}
+        result[path] = differing <= _DEP_JSON_BLOCKS
+    return result
+
+
+def _dep_fetch_manifests(
+    provider: Any,
+    ref: RepoRef,
+    paths: tuple[str, ...],
+    head_sha: str,
+    max_bytes: int,
+) -> tuple[dict[str, str], list[str]]:
+    manifests: dict[str, str] = {}
+    errors: list[str] = []
+    for path in paths:
+        try:
+            data = provider.get_file_at_ref(ref, path, head_sha, max_bytes=max_bytes)
+        except (ProviderError, ProviderUnsupported) as exc:
+            # Exception class only: provider messages may echo request URLs.
+            errors.append(f"{path}: {type(exc).__name__}")
+            continue
+        if data is None:
+            errors.append(f"{path}: missing at {head_sha}")
+            continue
+        manifests[path] = data.decode("utf-8", errors="replace")
+    return manifests, errors
+
+
+def _dep_check_dict(check: Any) -> dict[str, Any]:
+    return {
+        "group": check.group,
+        "check": check.check,
+        "status": check.status,
+        "detail": check.detail,
+        "versions": {package: list(versions) for package, versions in check.versions.items()},
+    }
+
+
+def _dep_render_checks(checks: list[Any], read_errors: list[str]) -> str:
+    lines: list[str] = [f"- [unverifiable] manifest read: {error}" for error in read_errors]
+    for check in checks:
+        versions = ", ".join(
+            f"{package}={'|'.join(versions) if versions else 'absent'}" for package, versions in sorted(check.versions.items())
+        )
+        suffix = f" ({versions})" if versions else ""
+        lines.append(f"- [{check.status}] {check.group}/{check.check}: {check.detail}{suffix}")
+    return "\n".join(lines) if lines else "- no deterministic checks configured"
+
+
+def _dep_render_constraints(dep: Any) -> str:
+    if not dep.groups:
+        return "none"
+    lines: list[str] = []
+    for group in dep.groups:
+        engines = ", ".join(f"{key} -> {package}" for key, package in group.engines) or "none"
+        lines.append(f"- {group.name}: aligned set {', '.join(group.packages)}; engines: {engines}")
+    return "\n".join(lines)
 
 
 __all__ = [

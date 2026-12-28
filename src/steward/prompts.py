@@ -33,6 +33,17 @@ TEMPLATE_REQUIRED: dict[str, tuple[str, ...]] = {
         "memory",
     ),
     "pr_review.md": ("repo_url", "cr_number", "head_sha", "diff", "memory"),
+    "dep_review.md": (
+        "repo_url",
+        "cr_number",
+        "head_sha",
+        "classification",
+        "manifest_paths",
+        "check_results",
+        "constraints",
+        "diff",
+        "memory",
+    ),
     "janitor.md": (
         "repo_url",
         "default_branch",

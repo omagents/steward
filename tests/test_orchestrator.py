@@ -13,6 +13,8 @@ from steward.cli import build_parser, doctor_report
 from steward.config import (
     AgentConfig,
     Config,
+    DependencyGroupConfig,
+    DependencyReviewConfig,
     EgressProxyConfig,
     LabelConfig,
     ProviderConfig,
@@ -24,7 +26,9 @@ from steward.config import (
 )
 from steward.models import (
     ChangeRequest,
+    ChangedFile,
     Check,
+    DiffResult,
     CheckSet,
     Comment,
     EditProvenance,
@@ -108,6 +112,10 @@ class FakeProvider(SCMProvider):
         self.checks: dict[int, CheckSet] = {}
         self.comments: dict[int, list[Comment]] = {}
         self.reviews: dict[int, list[dict]] = {}
+        self.cr_files: dict[int, list[str]] = {}
+        self.cr_diff: dict[int, str] = {}
+        self.files_at_ref: dict[tuple[str, str], bytes] = {}
+        self.file_reads: list[tuple[str, str]] = []
         self.branch_heads: dict[str, str | None] = {}
         self.created_crs: list[ChangeRequest] = []
         self.fail_issue_read = False
@@ -175,6 +183,19 @@ class FakeProvider(SCMProvider):
 
     def list_change_request_reviews(self, repo, number):
         return self.reviews.get(number, [])
+
+    def get_change_request_files(self, repo, number):
+        return [ChangedFile(path=p, additions=1, deletions=1) for p in self.cr_files.get(number, [])]
+
+    def get_change_request_diff(self, repo, number, *, max_bytes=60000):
+        return DiffResult(self.cr_diff.get(number, ""), truncated=False)
+
+    def get_file_at_ref(self, repo, path, ref, *, max_bytes=1048576):
+        self.file_reads.append((path, ref))
+        data = self.files_at_ref.get((path, ref))
+        if data is None or len(data) > max_bytes:
+            return None
+        return data
 
     def create_change_request(self, repo, *, source_branch, target_branch, title, body, draft=True):
         cr = ChangeRequest(len(self.created_crs) + 1, title, body, "open", draft, source_branch, target_branch, "newhead", is_fork=False)
@@ -266,6 +287,10 @@ class FakePublisher:
     def finalize_issue_reply(self, ticket, **kwargs):
         self.calls.append(("finalize_issue_reply", ticket.work_key, kwargs))
         return PublishResult(PublishOutcome.done, "")
+
+    def finalize_dep_review(self, ticket, **kwargs):
+        self.calls.append(("finalize_dep_review", ticket.work_key, kwargs))
+        return PublishResult(self.outcome if self.outcome != PublishOutcome.published else PublishOutcome.done, "", number=ticket.cr_number, head_sha=ticket.head_sha)
 
     def finalize_review(self, ticket, **kwargs):
         self.calls.append(("finalize_review", ticket.work_key, kwargs))
@@ -839,5 +864,128 @@ def test_interrupted_remote_head_mismatch_is_superseded(tmp_path: Path):
         assert ticket.status == "superseded"
         assert ticket.retry_count == 0
         assert ticket.published_head_sha == "old"
+    finally:
+        daemon.close()
+
+
+# --- dependency-update review execution (dep-review spec §6, §10) ---
+
+_GO_ALIGNED = (
+    "module x\n\ngo 1.22\n\nrequire (\n"
+    "\tk8s.io/api v0.37.3\n\tk8s.io/apimachinery v0.37.3\n\tk8s.io/client-go v0.37.3\n)\n"
+)
+_GO_SPLIT = (
+    "module x\n\ngo 1.22\n\nrequire (\n"
+    "\tk8s.io/api v0.37.4\n\tk8s.io/apimachinery v0.37.3\n\tk8s.io/client-go v0.37.3\n)\n"
+)
+
+
+def _dep_daemon(tmp_path: Path, *, worker_text: str, files: list[str], go_mod: str, outcome=PublishOutcome.done):
+    config = make_config(tmp_path, mode="draft-pr", sandbox="process")
+    repo = replace(
+        config.repos[0],
+        review=True,
+        dependency_review=DependencyReviewConfig(
+            authors="upgrade-bots",
+            bot_logins=("dependabot[bot]",),
+            groups=(DependencyGroupConfig(name="kubernetes-client", packages=("k8s.io/api", "k8s.io/apimachinery", "k8s.io/client-go")),),
+        ),
+    )
+    config = replace(config, repos=(repo,))
+    store = setup_store(config)
+    provider = FakeProvider()
+    provider.crs[7] = ChangeRequest(7, "bump", "", "open", False, "dependabot/k8s", "main", "h7", is_fork=False, author="dependabot[bot]")
+    provider.branch_heads["main"] = "base7"
+    provider.cr_files[7] = files
+    provider.cr_diff[7] = "diff --git a/go.mod b/go.mod\n@@ -3,2 +3,2 @@\n-\tk8s.io/api v0.37.3\n+\tk8s.io/api v0.37.4\n"
+    provider.files_at_ref[("go.mod", "h7")] = go_mod.encode()
+    provider.files_at_ref[("go.mod", "base7")] = _GO_ALIGNED.encode()
+    workspace = FakeWorkspaces()
+    worker = FakeWorker(text=worker_text)
+    publisher = FakePublisher(outcome=outcome)
+    publisher.store = store
+    daemon = StewardDaemon(
+        config,
+        store=store,
+        providers={"p": provider},
+        publisher_factory=lambda **kwargs: publisher,
+        workspace_factory=lambda **kwargs: workspace,
+        worker_factory=lambda **kwargs: worker,
+        proxy=FakeProxy(),
+    )
+    return daemon, store, provider, worker, publisher
+
+
+def test_dep_review_runs_checks_prompt_and_finalizes_verdict(tmp_path: Path):
+    daemon, store, provider, worker, publisher = _dep_daemon(
+        tmp_path, worker_text='{"verdict":"compatible","summary":"aligned set","findings":[]}', files=["go.mod", "go.sum"], go_mod=_GO_ALIGNED
+    )
+    try:
+        summary = daemon.run_once()
+        assert summary.claimed == 1 and summary.completed == 1, summary.to_dict()
+        assert len(worker.calls) == 1
+        prompt = worker.calls[0]["prompt"]
+        assert "untrusted" in prompt.lower()
+        assert "check results" in prompt.lower() and "facts" in prompt.lower()
+        assert "kubernetes-client/alignment" in prompt and "[pass]" in prompt
+        assert "go.mod" in prompt and "diff --git" in prompt
+        finalize = [c for c in publisher.calls if c[0] == "finalize_dep_review"]
+        assert len(finalize) == 1
+        assert finalize[0][2]["verdict"] == "compatible"
+        ticket = store.list_tickets(kind="dep-review")[0]
+        assert ticket.status == "done"
+        assert ticket.payload["classification"] == "dependency"
+        assert ticket.payload["check_results"][0]["status"] == "pass"
+        assert ticket.notification_pending is False
+        assert provider.file_reads and ("go.mod", "h7") in provider.file_reads
+        assert not [c for c in provider.__dict__.get("calls", []) if "label" in str(c)]
+    finally:
+        daemon.close()
+
+
+def test_dep_review_failed_check_forces_incompatible_over_worker_verdict(tmp_path: Path):
+    daemon, store, provider, worker, publisher = _dep_daemon(
+        tmp_path, worker_text='{"verdict":"compatible","summary":"looks fine","findings":[]}', files=["go.mod", "go.sum"], go_mod=_GO_SPLIT
+    )
+    try:
+        summary = daemon.run_once()
+        assert summary.completed == 1
+        prompt = worker.calls[0]["prompt"]
+        assert "[fail]" in prompt and "kubernetes-client/alignment" in prompt
+        finalize = [c for c in publisher.calls if c[0] == "finalize_dep_review"]
+        assert finalize[0][2]["verdict"] == "incompatible"
+        assert store.list_tickets(kind="dep-review")[0].status == "done"
+    finally:
+        daemon.close()
+
+
+def test_dep_review_lockfile_only_short_circuits_without_worker(tmp_path: Path):
+    daemon, store, provider, worker, publisher = _dep_daemon(
+        tmp_path, worker_text="should not run", files=["go.sum"], go_mod=_GO_ALIGNED
+    )
+    try:
+        summary = daemon.run_once()
+        assert summary.completed == 1
+        assert worker.calls == []
+        finalize = [c for c in publisher.calls if c[0] == "finalize_dep_review"]
+        assert finalize[0][2]["verdict"] == "unverifiable"
+        assert store.list_tickets(kind="dep-review")[0].status == "done"
+    finally:
+        daemon.close()
+
+
+def test_dep_review_needs_human_never_schedules_label_notification(tmp_path: Path):
+    daemon, store, provider, worker, publisher = _dep_daemon(
+        tmp_path, worker_text='{"verdict":"compatible","summary":"ok","findings":[]}', files=["go.mod"], go_mod=_GO_ALIGNED, outcome=PublishOutcome.needs_human
+    )
+    try:
+        summary = daemon.run_once()
+        assert summary.needs_human == 1
+        ticket = store.list_tickets(kind="dep-review")[0]
+        assert ticket.status == "needs_human"
+        assert ticket.notification_pending is False
+        # A notification retry pass must not touch the provider for this kind.
+        assert daemon._retry_pending_notifications() == []
+        assert not [c for c in publisher.calls if c[0] in {"mark_needs_human", "cleanup_terminal"}]
     finally:
         daemon.close()

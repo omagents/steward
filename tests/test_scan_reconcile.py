@@ -11,6 +11,7 @@ import pytest
 from steward.config import (
     AgentConfig,
     Config,
+    DependencyReviewConfig,
     EgressProxyConfig,
     LabelConfig,
     ProviderConfig,
@@ -22,6 +23,7 @@ from steward.config import (
 )
 from steward.models import (
     ChangeRequest,
+    ChangedFile,
     Check,
     CheckSet,
     Comment,
@@ -31,6 +33,7 @@ from steward.models import (
     LabelEvent,
     ProviderUser,
     RepoRef,
+    ReviewComment,
     aggregate_checks,
 )
 from steward.providers.base import ProviderError, ProviderUnsupported, SCMProvider
@@ -42,6 +45,7 @@ from steward.scan import (
     build_repo_refs,
     scan,
     scan_ci_fixes,
+    scan_dependency_reviews,
     scan_issues,
     scan_ready,
     scan_replies,
@@ -113,6 +117,8 @@ class FakeProvider(SCMProvider):
         self.checks: dict[Any, CheckSet] = {}
         self.comments: dict[int, list[Comment]] = {}
         self.reviews: dict[int, list[dict[str, Any]]] = {}
+        self.cr_files: dict[int, list[str]] = {}
+        self.files_at_ref: dict[tuple[str, str], bytes] = {}
         self.branch_heads: dict[str, str] = {}
         self.fail_list_issues = False
         self.default_branch = "main"
@@ -189,6 +195,33 @@ class FakeProvider(SCMProvider):
 
     def list_change_request_reviews(self, repo: RepoRef, number: int) -> list[dict[str, Any]]:
         return self.reviews.get(number, [])
+
+    def get_change_request_files(self, repo: RepoRef, number: int) -> list[ChangedFile]:
+        return [ChangedFile(path=p, additions=1, deletions=1) for p in self.cr_files.get(number, [])]
+
+    def get_file_at_ref(
+        self, repo: RepoRef, path: str, ref: str, *, max_bytes: int = 1048576
+    ) -> bytes | None:
+        self.calls.append(("get_file_at_ref", path, ref))
+        data = self.files_at_ref.get((path, ref))
+        if data is None or len(data) > max_bytes:
+            return None
+        return data
+
+    def submit_change_request_review(
+        self,
+        repo: RepoRef,
+        number: int,
+        *,
+        body: str,
+        expected_head_sha: str,
+        event: str = "comment",
+        comments: Sequence[ReviewComment] = (),
+    ) -> None:
+        self.calls.append(("submit_review", number, body, event, expected_head_sha))
+        self.reviews.setdefault(number, []).append(
+            {"author": self.bot_login, "head": expected_head_sha, "body": body, "commit_id": expected_head_sha}
+        )
 
     def post_change_request_comment(self, repo: RepoRef, number: int, body: str) -> None:
         self.calls.append(("post_cr_comment", number, body))
@@ -959,5 +992,123 @@ def test_closed_cr_supersedes_ready_and_review_siblings(tmp_path: Path):
         assert store.get(parent.work_key).status == "done"  # type: ignore[union-attr]
         assert store.get(ready.work_key).status == "superseded"  # type: ignore[union-attr]
         assert store.get(review.work_key).status == "superseded"  # type: ignore[union-attr]
+    finally:
+        store.close()
+
+
+# --- dependency-update review scanner (dep-review spec §6.1) ---
+
+
+def _dep_repo_config(tmp_path: Path, *, mode: str = "draft-pr", allowed_authors=()):
+    return make_config(
+        tmp_path,
+        [
+            {
+                "name": "r",
+                "mode": mode,
+                "review": True,
+                "review_draft": False,
+                "allowed_authors": tuple(allowed_authors),
+                "dependency_review": DependencyReviewConfig(
+                    authors="upgrade-bots", bot_logins=("dependabot[bot]",)
+                ),
+            }
+        ],
+    )
+
+
+def _bot_cr(number: int, head: str, *, author="dependabot[bot]", is_fork=False, branch=None):
+    return ChangeRequest(
+        number, f"bump {number}", "", "open", False, branch or f"dependabot/{number}", "main", head,
+        is_fork=is_fork, author=author,
+    )
+
+
+def test_dep_review_scan_selects_bot_prs_and_classifies(tmp_path: Path):
+    cfg = _dep_repo_config(tmp_path, allowed_authors=("alice",))
+    repo = cfg.repos[0]
+    provider = FakeProvider()
+    provider.crs = {
+        1: _bot_cr(1, "h1"),                                    # dependency: go.mod + go.sum
+        2: _bot_cr(2, "h2", is_fork=True),                       # fork: excluded
+        3: _bot_cr(3, "h3", author="alice"),                     # human: not a bot author
+        4: _bot_cr(4, "h4"),                                    # not-dependency: source only
+        5: _bot_cr(5, "h5"),                                    # not-dependency: workflow only
+        6: _bot_cr(6, "h6"),                                    # already done locally
+        7: _bot_cr(7, "h7"),                                    # remote marker exists
+        8: _bot_cr(8, "h8"),                                    # mixed: go.mod + src
+        9: _bot_cr(9, "h9", author="alice"),                     # human in allowed_authors but not bot list
+    }
+    provider.cr_files = {
+        1: ["go.mod", "go.sum"],
+        2: ["go.mod"],
+        3: ["go.mod"],
+        4: ["src/a.go"],
+        5: [".github/workflows/ci.yml"],
+        6: ["go.mod"],
+        7: ["go.mod"],
+        8: ["go.mod", "src/a.go"],
+        9: ["go.mod"],
+    }
+    provider.files_at_ref = {("go.mod", "h1"): b"module x\n", ("go.mod", "h8"): b"module x\n"}
+    provider.reviews[7] = [
+        {"author": "steward-bot", "head": "h7", "body": "<!-- steward:dep-review head=h7 verdict=compatible -->"},
+        {"author": "eve", "head": "h7", "body": "<!-- steward:dep-review head=h7 verdict=compatible -->"},
+    ]
+    store = make_store(tmp_path)
+    ref = make_ref(repo)
+    try:
+        store.claim(Ticket(
+            work_key="dep-review:done:6", provider="p", repo_key=repo.key, kind="dep-review", number=6,
+            cr_number=6, source_branch="dependabot/6", head_sha="h6", status="done", cr_reset_generation=0,
+        ))
+        items = scan_dependency_reviews(cfg, {repo.key: provider}, store, {repo.key: ref}, repo).items
+        numbers = sorted(item.number for item in items)
+        assert numbers == [1, 8], numbers
+        by_number = {item.number: item for item in items}
+        for item in items:
+            assert item.kind == "dep-review"
+            assert item.work_key == f"dep-review:{repo.key}:{item.number}:{item.head_sha}"
+            assert item.finding["cr"]["author"] == "dependabot[bot]"
+        assert by_number[1].finding["classification"] == "dependency"
+        assert by_number[1].finding["manifest_paths"] == ["go.mod"]
+        assert by_number[8].finding["classification"] == "mixed"
+        # No manifest is fetched for classification; selection is files-only.
+        assert all(call[0] != "get_file_at_ref" for call in provider.calls)
+    finally:
+        store.close()
+
+
+def test_dep_review_scan_observe_mode_creates_no_ticket(tmp_path: Path):
+    cfg = _dep_repo_config(tmp_path, mode="observe")
+    repo = cfg.repos[0]
+    provider = FakeProvider()
+    provider.crs = {1: _bot_cr(1, "h1")}
+    provider.cr_files = {1: ["go.mod"]}
+    store = make_store(tmp_path)
+    ref = make_ref(repo)
+    try:
+        items = scan_dependency_reviews(cfg, {repo.key: provider}, store, {repo.key: ref}, repo).items
+        assert items == []
+    finally:
+        store.close()
+
+
+def test_dep_review_scan_requires_enabled_and_bot_list(tmp_path: Path):
+    cfg = make_config(tmp_path, [{"name": "r", "review": True, "allowed_authors": ("alice",)}])
+    repo = cfg.repos[0]
+    provider = FakeProvider()
+    provider.crs = {1: _bot_cr(1, "h1", author="alice")}
+    provider.cr_files = {1: ["go.mod"]}
+    store = make_store(tmp_path)
+    ref = make_ref(repo)
+    try:
+        # No dependency_review block: the scanner is a no-op even though the
+        # author is allowlisted for ordinary review and touches only manifests.
+        assert scan_dependency_reviews(cfg, {repo.key: provider}, store, {repo.key: ref}, repo).items == []
+        # Registered in the dispatcher under its own kind.
+        from steward.scan import _SCAN_BY_KIND
+
+        assert _SCAN_BY_KIND["dep-review"] is scan_dependency_reviews
     finally:
         store.close()

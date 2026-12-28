@@ -136,14 +136,18 @@ def validate_patch_for_publication(
     changed = parsed.additions + parsed.deletions
     if changed > repo.max_changed_lines:
         reasons.append(f"diff exceeds max_changed_lines ({changed} > {repo.max_changed_lines})")
-    if ticket_kind == "security" and not getattr(repo.security, "allow_lockfile_changes", False):
+    lockfile_rejected = ticket_kind == "ci-fix" or (
+        ticket_kind == "security" and not getattr(repo.security, "allow_lockfile_changes", False)
+    )
+    if lockfile_rejected:
         lockfiles = [
             path
             for path in parsed.files
             if path.replace("\\", "/").split("/")[-1].casefold() in _LOCKFILES
         ]
         if lockfiles:
-            reasons.append(f"lockfile changes are forbidden for security tasks: {', '.join(lockfiles)}")
+            label = "security tasks" if ticket_kind == "security" else "ci-fix tasks"
+            reasons.append(f"lockfile changes are forbidden for {label}: {', '.join(lockfiles)}")
     found = detect_secrets(text, secret_values=secrets, added_lines_only=True)
     if found:
         reasons.append(f"patch contains secrets: {', '.join(found)}")
@@ -331,7 +335,7 @@ def validate_write(context: ValidationContext | Mapping[str, Any]) -> Validation
             reasons.append(f"outbound field {name} contains secrets: {', '.join(found)}")
 
     operation = ctx.operation
-    needs_cr = operation in {"ci-fix", "ready", "review"} or (
+    needs_cr = operation in {"ci-fix", "ready", "review", "dep-review"} or (
         operation in {"label", "terminal"} and ticket is not None and not ctx.terminal_cleanup
     )
     cr: ChangeRequest | None = None
@@ -361,7 +365,7 @@ def validate_write(context: ValidationContext | Mapping[str, Any]) -> Validation
             labels_checked = True
             if repo.labels.skip in issue.labels or repo.labels.needs_human in issue.labels:
                 reasons.append("stop label present on issue")
-        if not labels_checked and operation in {"ready", "review", "ci-fix"}:
+        if not labels_checked and operation in {"ready", "review", "ci-fix", "dep-review"}:
             reasons.append("unable to check stop labels")
 
     if operation == "issue":
@@ -474,6 +478,26 @@ def validate_write(context: ValidationContext | Mapping[str, Any]) -> Validation
             else:
                 if cr.author not in repo.allowed_authors:
                     reasons.append("human author is not allowlisted for review")
+    elif operation == "dep-review":
+        if cr is None:
+            reasons.append("change request unavailable")
+        else:
+            dep = getattr(repo, "dependency_review", None)
+            if dep is None or not getattr(dep, "bot_logins", ()):
+                reasons.append("dependency review is not enabled for this repository")
+            if cr.state != "open" or cr.merged:
+                reasons.append("change request is not open")
+            if cr.is_fork:
+                reasons.append("fork change requests are excluded")
+            if cr.source_branch.startswith("steward/"):
+                reasons.append("dependency review never targets steward/ branches")
+            if dep is not None and cr.author not in dep.bot_logins:
+                reasons.append("author is not a configured dependency bot")
+            expected = ctx.expected_head_sha or (ticket.head_sha if ticket is not None else None)
+            if expected is None or cr.head_sha != expected:
+                reasons.append("stale change request head")
+            if ticket is not None and ticket.head_sha and ticket.head_sha != cr.head_sha:
+                reasons.append("stale dep-review ticket head")
     elif operation == "retro":
         if ctx.patch is not None:
             reasons.extend(

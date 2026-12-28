@@ -29,6 +29,10 @@ SAMPLE_VALUES = {
     "summary": "advisory details",
     "history": "previous tickets summary",
     "memory_summary": "approved memory summary",
+    "classification": "dependency",
+    "manifest_paths": "go.mod",
+    "check_results": "- [fail] kubernetes-client/alignment: k8s.io/api has 2 versions",
+    "constraints": "groups: kubernetes-client (engines: none)",
 }
 
 
@@ -38,6 +42,7 @@ def test_all_templates_load_and_declare_expected_rules():
         "issue_reply.md",
         "ci_fix.md",
         "pr_review.md",
+        "dep_review.md",
         "janitor.md",
         "security_fix.md",
         "retro.md",
@@ -52,6 +57,12 @@ def test_all_templates_load_and_declare_expected_rules():
             assert "comment|request_changes" in template
             assert "approve" in lowered and "never approve" in lowered
             assert "merge" in lowered
+        if name == "dep_review.md":
+            assert "compatible|incompatible|unverifiable" in template
+            assert "check results" in lowered and "facts" in lowered
+            assert "release notes" in lowered
+            assert "approve" in lowered and "never approve" in lowered
+            assert "label" in lowered
         if name == "issue_reply.md":
             assert "no code" in lowered or "no code changes" in lowered or "without changing code" in lowered
         if name == "retro.md":

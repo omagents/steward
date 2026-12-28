@@ -7,6 +7,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Iterable, Sequence
 
 from steward.config import Config, ConfigError, RepoConfig
+from steward.dep_review import Classification, classify_change_request
 from steward.models import ChangeRequest, CheckSet, EditProvenance, Issue, LabelEvent, RepoRef
 from steward.providers.base import ProviderError, SCMProvider
 from steward.providers.registry import build_repo_ref
@@ -780,12 +781,122 @@ def scan_security(
     return ScanResult()
 
 
+def scan_dependency_reviews(
+    config: Config,
+    providers: Any,
+    store: Store,
+    refs: dict[str, RepoRef] | None,
+    repo: RepoConfig,
+    *,
+    now: float | None = None,
+) -> ScanResult:
+    """Select bot-authored dependency change requests for a compatibility verdict.
+
+    Authorization is the repository's resolved bot list alone (spec §6.1):
+    ``allowed_authors`` is deliberately not consulted, forks are excluded,
+    and bot change requests are never on ``steward/`` branches. Classification
+    here is a files-only pre-filter; the orchestrator recomputes it with the
+    manifest text before rendering the verdict prompt.
+    """
+    result = ScanResult()
+    dep = repo.dependency_review
+    if dep is None or not repo.review:
+        return result
+    if repo.mode != "draft-pr":
+        return result
+    provider = resolve_provider(providers, repo)
+    ref = resolve_ref(config, refs, repo)
+    try:
+        change_requests = provider.list_open_change_requests(ref)
+    except ProviderError as exc:
+        result.errors.append(f"{repo.key} dep-review: {exc}")
+        return result
+    bot_login = _bot_login(provider)
+    done_tickets = store.list_tickets(repo_key=repo.key, kind="dep-review", status="done")
+    for cr in change_requests:
+        if cr.state != "open" or cr.merged or cr.is_fork:
+            continue
+        if cr.source_branch.startswith("steward/"):
+            continue
+        if cr.author not in dep.bot_logins:
+            continue
+        if store.has_terminal_for_cr(repo.key, cr.number):
+            continue
+        if any(t.cr_number == cr.number and t.head_sha == cr.head_sha for t in done_tickets):
+            continue
+        try:
+            reviews = provider.list_change_request_reviews(ref, cr.number)
+        except ProviderError as exc:
+            result.errors.append(f"{repo.key} dep-review markers #{cr.number}: {exc}")
+            continue
+        dep_marker = f"steward:dep-review head={cr.head_sha}"
+        if bot_login and any(
+            review.get("author") == bot_login
+            and review.get("head") == cr.head_sha
+            and (review.get("kind") == "dep-review" or dep_marker in str(review.get("body") or ""))
+            for review in reviews
+        ):
+            continue
+        try:
+            files = provider.get_change_request_files(ref, cr.number)
+        except ProviderError as exc:
+            result.errors.append(f"{repo.key} dep-review files #{cr.number}: {exc}")
+            continue
+        changed_paths = [changed.path for changed in files]
+        # package.json confinement is decided at execution time from base/head
+        # text; here it is assumed confined so npm dependency PRs are selected.
+        provisional = classify_change_request(
+            changed_paths,
+            manifest_paths_diff={
+                path: True for path in changed_paths if path.replace("\\", "/").rsplit("/", 1)[-1] == "package.json"
+            },
+            max_manifest_paths=dep.max_manifest_paths,
+        )
+        if provisional.classification == Classification.NOT_DEPENDENCY:
+            continue
+        generation = store.current_reset_generation(repo.key, "cr", str(cr.number))
+        work_key = make_work_key(
+            "dep-review", repo.key, cr.number, head_sha=cr.head_sha, reset_generation=generation
+        )
+        if store.has_work_key(work_key):
+            continue
+        result.items.append(
+            ScanItem(
+                work_key=work_key,
+                kind="dep-review",
+                provider=repo.provider,
+                repo_key=repo.key,
+                repo_url=repo.url,
+                number=cr.number,
+                source_branch=cr.source_branch,
+                target_branch=cr.target_branch,
+                head_sha=cr.head_sha,
+                mode=repo.mode,
+                language=repo.language,
+                max_changed_lines=repo.max_changed_lines,
+                max_attempts=repo.max_attempts,
+                reset_generation=generation,
+                cr_reset_generation=generation,
+                origin_kind="",
+                finding={
+                    "cr": cr_payload(cr),
+                    "expected_head_sha": cr.head_sha,
+                    "classification": provisional.classification.value,
+                    "manifest_paths": list(provisional.manifest_paths),
+                    "reason": provisional.reason,
+                },
+            )
+        )
+    return result
+
+
 _SCAN_BY_KIND = {
     "issue": scan_issues,
     "reply": scan_replies,
     "ci-fix": scan_ci_fixes,
     "ready": scan_ready,
     "review": scan_reviews,
+    "dep-review": scan_dependency_reviews,
     "janitor": scan_janitor,
     "security": scan_security,
     "retro": scan_retro,

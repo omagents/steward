@@ -97,6 +97,57 @@ def parse_review_output(
     return str(verdict), summary, comments
 
 
+def parse_dep_review_output(
+    text: str,
+    *,
+    forced_incompatible: bool = False,
+    unverifiable: bool = False,
+) -> tuple[str, str, list[ReviewComment]]:
+    """Parse a dependency-review worker reply into (verdict, summary, findings).
+
+    The verdict is one of compatible / incompatible / unverifiable. Anything
+    else, including approve and request_changes, is unverifiable. A failed
+    deterministic check forces incompatible; an unverifiable input forces
+    unverifiable. The worker can never upgrade a verdict past the facts.
+    """
+    import json
+
+    try:
+        payload = json.loads(text)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return "unverifiable", (text or "").strip()[:4000], []
+    if not isinstance(payload, dict):
+        return "unverifiable", (text or "").strip()[:4000], []
+    verdict = payload.get("verdict")
+    if verdict not in {"compatible", "incompatible", "unverifiable"}:
+        verdict = "unverifiable"
+    if unverifiable:
+        verdict = "unverifiable"
+    elif forced_incompatible and verdict == "compatible":
+        verdict = "incompatible"
+    summary = str(payload.get("summary") or "")
+    comments: list[ReviewComment] = []
+    findings = payload.get("findings")
+    if isinstance(findings, list):
+        for item in findings:
+            if not isinstance(item, dict):
+                continue
+            path = str(item.get("path") or "")
+            if not path:
+                continue
+            try:
+                line = int(item.get("line") or 0)
+            except (TypeError, ValueError):
+                line = 0
+            body = str(item.get("body") or "")
+            if not body:
+                continue
+            severity = str(item.get("severity") or "info")
+            side = str(item.get("side") or "RIGHT")
+            comments.append(ReviewComment(path=path, line=line, body=body, severity=severity, side=side))
+    return str(verdict), summary, comments
+
+
 class Publisher:
     def __init__(
         self,
@@ -1564,9 +1615,142 @@ class Publisher:
             return self._classify_exception(exc, checkpointed=checkpointed)
 
 
+    def finalize_dep_review(
+        self,
+        ticket: Ticket,
+        *,
+        verdict: str,
+        body: str,
+        cr: ChangeRequest | None = None,
+    ) -> PublishResult:
+        """Record (and optionally post) one advisory dependency-review verdict.
+
+        The only provider write is one review comment ending with the
+        dep-review marker. Labels are never touched; the verdict never maps
+        to approval (spec §6.3, §7).
+        """
+        checkpointed = False
+        try:
+            if verdict not in {"compatible", "incompatible", "unverifiable"}:
+                return PublishResult(
+                    PublishOutcome.needs_human,
+                    f"dep-review verdict {verdict!r} is not compatible/incompatible/unverifiable (never approve)",
+                    number=ticket.cr_number,
+                )
+            dep = getattr(self.repo, "dependency_review", None)
+            if dep is None:
+                return PublishResult(PublishOutcome.needs_human, "dependency review is not enabled", number=ticket.cr_number)
+            if cr is None:
+                if ticket.cr_number is None:
+                    raise PublicationRejected("dep-review ticket missing change request")
+                cr = self.provider.get_change_request(self.ref, ticket.cr_number)
+            expected = ticket.head_sha
+            validation = validate_write(
+                ValidationContext(
+                    operation="dep-review",
+                    provider=self.provider,
+                    repo=self.repo,
+                    ref=self.ref,
+                    store=self.store,
+                    ticket=ticket,
+                    config=self.config,
+                    cr=cr,
+                    expected_head_sha=expected,
+                )
+            )
+            if not validation.ok:
+                return self._outcome_for_validation(validation.reasons)
+            marker = f"<!-- steward:dep-review head={expected} verdict={verdict} -->"
+            bot_login = None
+            try:
+                bot_login = self.provider.check_auth().login
+            except ProviderError:
+                bot_login = None
+            try:
+                reviews = self.provider.list_change_request_reviews(self.ref, cr.number)
+            except ProviderError:
+                reviews = []
+            for review in reviews:
+                if (
+                    bot_login
+                    and review.get("author") == bot_login
+                    and review.get("head") == expected
+                    and (review.get("kind") == "dep-review" or marker.rsplit(" ", 1)[0] in str(review.get("body") or ""))
+                ):
+                    return PublishResult(
+                        PublishOutcome.done,
+                        "dep-review marker already exists",
+                        branch=cr.source_branch,
+                        number=cr.number,
+                        head_sha=expected,
+                    )
+            server_enforced = "server_enforced_review_head" in getattr(
+                self.provider, "capabilities", frozenset()
+            )
+            final_body = self._sanitize_text(
+                f"{body.rstrip()}\n\n{marker}", expected_marker=marker if server_enforced else None
+            )
+            if not dep.post_comment:
+                self._update_ticket(
+                    ticket,
+                    payload={
+                        **(ticket.payload or {}),
+                        "verdict": verdict,
+                        "dep_review_body": final_body,
+                        "posted": False,
+                    },
+                )
+                return PublishResult(
+                    PublishOutcome.done,
+                    "dep-review verdict recorded locally (post_comment disabled)",
+                    branch=cr.source_branch,
+                    number=cr.number,
+                    head_sha=expected,
+                )
+            checkpointed = True
+            self.provider.submit_change_request_review(
+                self.ref,
+                cr.number,
+                body=final_body,
+                expected_head_sha=expected,
+                event="comment",
+                comments=(),
+            )
+            self._update_ticket(
+                ticket,
+                payload={**(ticket.payload or {}), "verdict": verdict, "dep_review_body": final_body, "posted": True},
+            )
+            if not server_enforced:
+                live = self.provider.get_change_request(self.ref, cr.number)
+                if live.head_sha != expected:
+                    note_body = self._sanitize_text(
+                        f"superseded: dependency review was for {expected}, "
+                        f"but the current head is {live.head_sha}.",
+                        is_title=False,
+                    )
+                    self.provider.post_change_request_comment(self.ref, cr.number, note_body)
+                    return PublishResult(
+                        PublishOutcome.superseded,
+                        "change request head moved during dep-review submission",
+                        branch=cr.source_branch,
+                        number=cr.number,
+                        head_sha=live.head_sha,
+                    )
+            return PublishResult(
+                PublishOutcome.done,
+                "dep-review verdict posted",
+                branch=cr.source_branch,
+                number=cr.number,
+                head_sha=expected,
+            )
+        except Exception as exc:
+            return self._classify_exception(exc, checkpointed=checkpointed)
+
+
 __all__ = [
     "PublicationRejected",
     "PublishResult",
     "Publisher",
+    "parse_dep_review_output",
     "parse_review_output",
 ]
