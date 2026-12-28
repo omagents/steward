@@ -140,6 +140,23 @@ class SCMProvider(ABC):
     def get_change_request_diff(self, repo: RepoRef, number: int, *, max_bytes: int = 60000) -> DiffResult:
         raise ProviderUnsupported("get_change_request_diff unsupported")
 
+    def get_file_at_ref(
+        self,
+        repo: RepoRef,
+        path: str,
+        ref: str,
+        *,
+        max_bytes: int = 1048576,
+    ) -> bytes | None:
+        """Raw bytes of ``path`` as of ``ref``; None when absent.
+
+        Used by dependency review to read the post-change manifest at the
+        change-request head. Content is untrusted and size-bounded; adapters
+        raise ProviderUnsupported above ``max_bytes`` so callers never hold an
+        unbounded file.
+        """
+        raise ProviderUnsupported("get_file_at_ref unsupported")
+
     def create_change_request(
         self,
         repo: RepoRef,

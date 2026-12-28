@@ -35,7 +35,10 @@ from steward.providers.base import (
 )
 from steward.providers.http import HttpxClient
 
-_REVIEW_MARKER = re.compile(r"<!--\s*steward:review\s+head=([0-9a-fA-F]+)\s*-->", re.IGNORECASE)
+_REVIEW_MARKER = re.compile(
+    r"<!--\s*steward:(review|dep-review)\s+head=([0-9a-fA-F]+)(?:\s+verdict=([a-z]+))?\s*-->",
+    re.IGNORECASE,
+)
 _DRAFT_PREFIXES = ("Draft:", "WIP:", "[Draft]", "[WIP]", "(Draft)", "(WIP)")
 _LINK_NEXT = re.compile(r'<([^>]+)>\s*;\s*rel="next"')
 
@@ -539,10 +542,31 @@ class GitLabProvider(SCMProvider):
                     "commit_id": "",
                     "body": body,
                     "marker": marker.group(0),
-                    "head": marker.group(1),
+                    "kind": (marker.group(1) or "review").lower(),
+                    "head": marker.group(2),
+                    "verdict": marker.group(3),
                 }
             )
         return results
+
+    def get_file_at_ref(self, repo: RepoRef, path: str, ref: str, *, max_bytes: int = 1048576) -> bytes | None:
+        encoded = "/".join(quote(segment, safe="") for segment in path.split("/"))
+        response = self._request(
+            "GET",
+            self._p(repo, f"/repository/files/{encoded}/raw"),
+            params={"ref": ref},
+            raise_for_status=False,
+        )
+        if response.status_code == 404:
+            return None
+        if response.status_code >= 400:
+            self._http.raise_for_status(response)
+        data = response.content
+        if len(data) > max_bytes:
+            raise ProviderUnsupported(
+                f"file {path!r} at {ref} exceeds max_bytes ({len(data)} > {max_bytes})"
+            )
+        return data
 
     def get_branch_head(self, repo: RepoRef, branch: str) -> str | None:
         response = self._request(

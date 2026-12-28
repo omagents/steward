@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 from typing import Any
 
 import httpx
@@ -229,3 +230,134 @@ def test_review_listing_is_paginated_and_spoofing_filtered():
         if name == "github":
             assert any(r.get("author") == "eve" and r.get("head") == "dead" for r in reviews)
             assert not any(r.get("author") == "steward-bot" and r.get("head") == "dead" for r in reviews)
+
+
+# --- get_file_at_ref and dep-review marker (dep-review spec §5.2, §8) ---
+
+_GO_MOD_BYTES = b"module x\n\ngo 1.22\n\nrequire (\n\tk8s.io/api v0.37.3\n\tk8s.io/apimachinery v0.37.3 // indirect\n)\n"
+
+
+def _file_route(kind: str):
+    """Return a handler serving go.mod / missing.txt / big.bin for one adapter."""
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        path = req.url.path
+        raw_path = req.url.raw_path.decode() if isinstance(req.url.raw_path, bytes) else str(req.url.raw_path)
+        raw_path_no_query = raw_path.split("?", 1)[0]
+        is_file_route = (
+            (kind == "github" and "/contents/" in path)
+            or (kind == "gitea" and "/contents/" in path)
+            or (kind == "gitlab" and "/repository/files/" in raw_path_no_query and raw_path_no_query.endswith("/raw"))
+        )
+        if not is_file_route or req.method != "GET":
+            return httpx.Response(404, json={"message": "unrouted"})
+        if "ref=abc" not in raw_path:
+            return httpx.Response(404, json={"message": "no such ref"})
+        if "missing.txt" in path:
+            return httpx.Response(404, json={"message": "not found"})
+        if "big.bin" in path:
+            body = b"0123456789" * 20
+            if kind == "gitea":
+                return httpx.Response(200, json={"content": base64.b64encode(body).decode(), "encoding": "base64"})
+            return httpx.Response(200, content=body, headers={"Content-Type": "application/octet-stream"})
+        if "go.mod" in path:
+            if kind == "gitea":
+                return httpx.Response(
+                    200, json={"content": base64.b64encode(_GO_MOD_BYTES).decode(), "encoding": "base64", "path": "go.mod"}
+                )
+            return httpx.Response(200, content=_GO_MOD_BYTES, headers={"Content-Type": "text/plain; charset=utf-8"})
+        return httpx.Response(404, json={"message": "unrouted file"})
+
+    return handler
+
+
+def make_file_providers():
+    from steward.providers.gitea import GiteaProvider
+    from steward.providers.github import GitHubProvider
+    from steward.providers.gitlab import GitLabProvider
+
+    return {
+        "github": GitHubProvider(
+            name="github", url="https://github.com", token="t",
+            client=HttpxClient(base_url="https://api.github.com", transport=httpx.MockTransport(_file_route("github"))),
+        ),
+        "gitea": GiteaProvider(
+            name="gitea", url="https://gitea.example.com", token="t",
+            client=HttpxClient(base_url="https://gitea.example.com/api/v1", transport=httpx.MockTransport(_file_route("gitea"))),
+        ),
+        "gitlab": GitLabProvider(
+            name="gitlab", url="https://gitlab.example.com", token="t",
+            client=HttpxClient(base_url="https://gitlab.example.com/api/v4", transport=httpx.MockTransport(_file_route("gitlab"))),
+        ),
+    }
+
+
+def test_get_file_at_ref_returns_raw_bytes_for_all_adapters():
+    providers = make_file_providers()
+    ref_map = refs()
+    for name, provider in providers.items():
+        data = provider.get_file_at_ref(ref_map[name], "go.mod", "abc")
+        assert data == _GO_MOD_BYTES, name
+
+
+def test_get_file_at_ref_missing_file_returns_none():
+    providers = make_file_providers()
+    ref_map = refs()
+    for name, provider in providers.items():
+        assert provider.get_file_at_ref(ref_map[name], "missing.txt", "abc") is None, name
+
+
+def test_get_file_at_ref_oversize_rejected():
+    providers = make_file_providers()
+    ref_map = refs()
+    for name, provider in providers.items():
+        with pytest.raises(ProviderUnsupported):
+            provider.get_file_at_ref(ref_map[name], "big.bin", "abc", max_bytes=8)
+
+
+def test_get_file_at_ref_is_declared_on_base():
+    assert callable(getattr(SCMProvider, "get_file_at_ref", None))
+
+
+def _marker_route(bot_body: str):
+    def handler(req: httpx.Request) -> httpx.Response:
+        path = req.url.path
+        item = {
+            "id": 1, "user": {"login": "steward-bot"}, "username": "steward-bot",
+            "author": {"username": "steward-bot"}, "commit_id": "abc", "body": bot_body, "system": False,
+        }
+        if "/user" in path:
+            return httpx.Response(200, json={"login": "steward-bot", "username": "steward-bot"})
+        if "/reviews" in path:
+            return httpx.Response(200, json=[item])
+        if "/notes" in path or "/comments" in path:
+            return httpx.Response(200, json=[item])
+        return httpx.Response(404, json={"message": "unrouted"})
+
+    return handler
+
+
+def test_dep_review_marker_recognised_with_kind_and_verdict():
+    from steward.providers.gitea import GiteaProvider
+    from steward.providers.github import GitHubProvider
+    from steward.providers.gitlab import GitLabProvider
+
+    dep_body = "verdict text\n<!-- steward:dep-review head=abc verdict=incompatible -->"
+    plain_body = "<!-- steward:review head=abc -->"
+    ref = RepoRef("github", "github", "github.com", "o/r", "https://github.com/o/r")
+    for body, kind, verdict in ((dep_body, "dep-review", "incompatible"), (plain_body, "review", None)):
+        transport = httpx.MockTransport(_marker_route(body))
+        providers = {
+            "github": GitHubProvider(name="github", url="https://github.com", token="t",
+                                     client=HttpxClient(base_url="https://api.github.com", transport=transport)),
+            "gitea": GiteaProvider(name="gitea", url="https://gitea.example.com", token="t",
+                                   client=HttpxClient(base_url="https://gitea.example.com/api/v1", transport=transport)),
+            "gitlab": GitLabProvider(name="gitlab", url="https://gitlab.example.com", token="t",
+                                     client=HttpxClient(base_url="https://gitlab.example.com/api/v4", transport=transport)),
+        }
+        for name, provider in providers.items():
+            reviews = provider.list_change_request_reviews(ref, 1)
+            assert len(reviews) == 1, (name, kind, reviews)
+            assert reviews[0]["kind"] == kind, (name, reviews[0])
+            assert reviews[0]["head"] == "abc", (name, reviews[0])
+            assert reviews[0]["verdict"] == verdict, (name, reviews[0])

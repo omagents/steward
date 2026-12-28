@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 import re
 from datetime import datetime, timezone
@@ -34,7 +35,10 @@ from steward.providers.base import (
 )
 from steward.providers.http import HttpxClient
 
-_REVIEW_MARKER = re.compile(r"<!--\s*steward:review\s+head=([0-9a-fA-F]+)\s*-->", re.IGNORECASE)
+_REVIEW_MARKER = re.compile(
+    r"<!--\s*steward:(review|dep-review)\s+head=([0-9a-fA-F]+)(?:\s+verdict=([a-z]+))?\s*-->",
+    re.IGNORECASE,
+)
 
 
 def _parse_ts(value: str | None) -> float | None:
@@ -475,10 +479,45 @@ class GiteaProvider(SCMProvider):
                     "commit_id": "",
                     "body": body,
                     "marker": marker.group(0),
-                    "head": marker.group(1),
+                    "kind": (marker.group(1) or "review").lower(),
+                    "head": marker.group(2),
+                    "verdict": marker.group(3),
                 }
             )
         return results
+
+    def get_file_at_ref(self, repo: RepoRef, path: str, ref: str, *, max_bytes: int = 1048576) -> bytes | None:
+        encoded = "/".join(quote(segment, safe="") for segment in path.split("/"))
+        response = self._request(
+            "GET",
+            f"{self._repo_path(repo)}/contents/{encoded}",
+            params={"ref": ref},
+            raise_for_status=False,
+        )
+        if response.status_code == 404:
+            return None
+        if response.status_code >= 400:
+            self._http.raise_for_status(response)
+        payload = response.json()
+        if isinstance(payload, list):
+            payload = payload[0] if payload else None
+        if not isinstance(payload, dict):
+            raise ProviderUnsupported("Gitea contents payload is not a file entry")
+        encoding = str(payload.get("encoding") or "").lower()
+        content = payload.get("content")
+        if not isinstance(content, str) or not content:
+            raise ProviderUnsupported("Gitea contents payload has no content")
+        if encoding and encoding != "base64":
+            raise ProviderUnsupported(f"Gitea contents encoding {encoding!r} is unsupported")
+        try:
+            data = base64.b64decode("".join(content.split()), validate=True)
+        except ValueError as exc:
+            raise ProviderUnsupported(f"Gitea contents payload is not valid base64: {exc}") from exc
+        if len(data) > max_bytes:
+            raise ProviderUnsupported(
+                f"file {path!r} at {ref} exceeds max_bytes ({len(data)} > {max_bytes})"
+            )
+        return data
 
     def get_branch_head(self, repo: RepoRef, branch: str) -> str | None:
         encoded = "/".join(quote(segment, safe="") for segment in branch.split("/"))

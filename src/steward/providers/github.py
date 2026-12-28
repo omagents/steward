@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import binascii
 import re
 import threading
 import time
@@ -36,7 +38,10 @@ from steward.providers.base import (
 from steward.providers.http import HttpxClient, fetch_presigned_log
 from steward.sanitize import sanitize_error
 
-_REVIEW_MARKER = re.compile(r"<!--\s*steward:review\s+head=([0-9a-fA-F]+)\s*-->", re.IGNORECASE)
+_REVIEW_MARKER = re.compile(
+    r"<!--\s*steward:(review|dep-review)\s+head=([0-9a-fA-F]+)(?:\s+verdict=([a-z]+))?\s*-->",
+    re.IGNORECASE,
+)
 _WORKFLOW_RUN = re.compile(r"/actions/runs/(\d+)/job/(\d+)")
 _LINK_NEXT = re.compile(r'<([^>]+)>\s*;\s*rel="next"')
 
@@ -595,7 +600,9 @@ class GitHubProvider(SCMProvider):
                     "body": body,
                     "state": str(item.get("state") or ""),
                     "marker": marker.group(0) if marker else None,
-                    "head": marker.group(1) if marker else None,
+                    "kind": (marker.group(1) or "review").lower() if marker else None,
+                    "head": marker.group(2) if marker else None,
+                    "verdict": marker.group(3) if marker else None,
                 }
             )
         return results
@@ -633,6 +640,37 @@ class GitHubProvider(SCMProvider):
                 )
             )
         return files
+
+    def get_file_at_ref(self, repo: RepoRef, path: str, ref: str, *, max_bytes: int = 1048576) -> bytes | None:
+        encoded = "/".join(quote(segment, safe="") for segment in path.split("/"))
+        response = self._request(
+            "GET",
+            f"{self._repo_path(repo)}/contents/{encoded}",
+            params={"ref": ref},
+            headers={"Accept": "application/vnd.github.raw+json"},
+            raise_for_status=False,
+        )
+        if response.status_code == 404:
+            return None
+        if response.status_code >= 400:
+            self._http.raise_for_status(response)
+        if "json" in (response.headers.get("Content-Type") or "").lower():
+            payload = response.json()
+            if not isinstance(payload, dict):
+                raise ProviderUnsupported("GitHub contents payload is not an object")
+            if payload.get("encoding") != "base64" or not isinstance(payload.get("content"), str):
+                raise ProviderUnsupported("GitHub contents payload has no decodable content")
+            try:
+                data = base64.b64decode("".join(payload["content"].split()), validate=True)
+            except (ValueError, binascii.Error) as exc:
+                raise ProviderUnsupported(f"GitHub contents payload is not valid base64: {exc}") from exc
+        else:
+            data = response.content
+        if len(data) > max_bytes:
+            raise ProviderUnsupported(
+                f"file {path!r} at {ref} exceeds max_bytes ({len(data)} > {max_bytes})"
+            )
+        return data
 
     def get_change_request_diff(self, repo: RepoRef, number: int, *, max_bytes: int = 60000) -> DiffResult:
         try:
