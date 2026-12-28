@@ -26,6 +26,32 @@ spec:
       {{- end }}
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      initContainers:
+        # The daemon expects an migrated schema (steward doctor flags otherwise).
+        # Single replica + Recreate, so one migration per start is safe.
+        - name: db-migrate
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["steward"]
+          args: ["db", "migrate", "--config", "/etc/steward/steward.yaml"]
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          env:
+            - name: STEWARD_CONFIG
+              value: /etc/steward/steward.yaml
+          {{- if or .Values.secrets .Values.existingSecret }}
+          envFrom:
+            - secretRef:
+                name: {{ include "steward.secretName" . }}
+          {{- end }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/steward
+              readOnly: true
+            - name: data
+              mountPath: /var/lib/steward
+            - name: tmp
+              mountPath: /tmp
       containers:
         - name: steward
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"

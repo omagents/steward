@@ -163,11 +163,16 @@ def doctor_report(
                     "--tools",
                 }
                 missing = mandatory - flags
-                if result.returncode != 0 or missing:
+                if result.returncode != 0:
+                    # Report the run failure itself; "flags missing" would be a
+                    # misleading diagnosis when no help text was produced at all.
+                    detail = output.strip().splitlines()[-1:] or ["no output"]
                     errors.append(
-                        "pinned Pi image is missing mandatory CLI/isolation flags: "
-                        + (", ".join(sorted(missing)) if missing else f"pi --help exit {result.returncode}")
+                        f"could not run 'pi --help' inside the pinned image "
+                        f"(exit {result.returncode}): {detail[0][:300]}"
                     )
+                elif missing:
+                    errors.append("pinned Pi image is missing mandatory CLI/isolation flags: " + ", ".join(sorted(missing)))
                 else:
                     messages.append("Pi CLI flags verified inside pinned image")
             except Exception as exc:

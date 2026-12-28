@@ -170,6 +170,10 @@ jobs:
         run: kubectl exec deploy/steward -- podman run --rm --network=none docker.io/library/alpine:3.20 sh -c 'test "$(id -u)" = 0 && echo NESTED_ROOTLESS_OK'
       - name: Pull the canary into the nested storage (requires a public package)
         run: kubectl exec deploy/steward -- podman pull ghcr.io/omagents/steward:canary
+      - name: Nested worker image runs pi through its entrypoint (diagnostics)
+        run: |
+          kubectl exec deploy/steward -- podman run --rm --network=none ghcr.io/omagents/steward:canary pi --help 2>&1 | head -5
+          echo "nested pi --help exit=${PIPESTATUS[0]}"
       - name: Doctor (proxy + Pi RPC smoke through the nested worker)
         run: kubectl exec deploy/steward -- steward doctor --config /etc/steward/steward.yaml
       - name: Diagnostics on failure
