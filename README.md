@@ -18,6 +18,7 @@ Steward is a self-hosted multi-repository maintenance agent. Deploy it on one ma
 ## Documentation
 
 - Website overview: <https://omagents.github.io/topics/steward/>
+- Website tutorial (install, configure, verify, operate, troubleshoot): <https://omagents.github.io/topics/steward/#install>
 - Design spec: `docs/specs/2026-12-27-steward-design.md`
 - Implementation plan: `docs/plans/2026-12-27-steward-implementation.md`
 - Deployment runbook: `docs/runbooks/deployment.md`
@@ -30,13 +31,21 @@ Steward is a self-hosted multi-repository maintenance agent. Deploy it on one ma
 
 Steward is distributed as **one container image**, `ghcr.io/omagents/steward`, that serves both roles: the trusted daemon (Python 3.12 + steward + rootless Podman + Git, uid 10001) and the untrusted worker (Node + Pi + Git + `socat` + the egress forwarder, which is the image's default entrypoint). The daemon runs inside its own container and launches workers with **nested rootless Podman inside the daemon container** (design spec option B). It is deployed only through the Helm chart or docker compose; there is no systemd unit, and `pip install` is a developer workflow, not a deployment.
 
-**Image tags:** every push to `main` publishes `ghcr.io/omagents/steward:canary`; a release (git tag `v*`) publishes `ghcr.io/omagents/steward:<version>` and `:latest` plus the chart `ghcr.io/omagents/charts/steward:<version>`. The chart is built only on release. Production pins `agent.image` (the worker image — the same artifact) by digest: `ghcr.io/omagents/steward@sha256:...`.
+### 1. Prerequisites
 
-### Helm chart
+- A Kubernetes cluster (Helm) or a Docker host (compose) whose pods/containers may run **privileged** with user namespaces. Nested rootless Podman mounts a fresh procfs/sysfs for every worker, and the kernel only allows that when the daemon container's own `/proc` and `/sys` are fully visible; the masked and read-only paths that container runtimes mount under `/proc` by default defeat it (`operation not permitted`). The chart and compose file therefore run the daemon container as `privileged: true`, while the daemon **process** still runs as the unprivileged uid/gid 10001.
+- Registry egress from the daemon to `ghcr.io`, so it can pull the worker image into its nested container storage on first use, unless the `/var/lib/steward` volume is pre-seeded.
+- A persistent volume for `/var/lib/steward` (state database, tickets, memory, worker storage): the chart creates a 10Gi PVC by default; compose uses the `steward-data` named volume.
+
+### 2. Image
+
+`ghcr.io/omagents/steward`: `:canary` tracks `main` and is published on every push (no release has been published yet); a release (git tag `v*`) publishes `:<version>` and `:latest` together with the chart `ghcr.io/omagents/charts/steward:<version>`, and the chart is built only on release. In production, pin `agent.image` — the worker image, the same artifact as the daemon — by digest: `ghcr.io/omagents/steward@sha256:...`.
+
+### 3. Install with Helm
 
 ```bash
 helm upgrade --install steward oci://ghcr.io/omagents/charts/steward --version <v> -f values.yaml
-kubectl logs -f deploy/steward
+kubectl exec deploy/steward -c steward -- steward doctor --config /etc/steward/steward.yaml
 ```
 
 Minimal `values.yaml` (defaults in `charts/steward/values.yaml`):
@@ -64,17 +73,27 @@ persistence:
   size: 10Gi
 ```
 
-### docker compose
+`config` is rendered verbatim into a ConfigMap mounted at `/etc/steward/steward.yaml`; `secrets` (or an `existingSecret`) becomes the container environment that `env:NAME` references in `config` resolve against. The chart runs `steward db migrate` in an initContainer on every start, deploys exactly one replica (`Recreate`), and mounts the PVC at `/var/lib/steward`.
+
+### 4. Install with docker compose
 
 ```bash
-docker compose -f deploy/compose/docker-compose.yaml up -d
+cp deploy/compose/docker-compose.yaml .     # pin the image digest for production
+# Create ./steward.yaml (see "Minimal configuration example" below) and .env with the env:NAME secrets
+docker compose up -d
+docker compose exec steward steward db migrate --config /etc/steward/steward.yaml
+docker compose exec steward steward doctor --config /etc/steward/steward.yaml
 ```
 
-The compose file mounts `./steward.yaml` read-only at `/etc/steward/steward.yaml`, reads secrets from `.env` (for `env:NAME` references), and keeps state in the `steward-data` volume at `/var/lib/steward`. Pin the image digest in production.
+The compose file mounts `./steward.yaml` read-only at `/etc/steward/steward.yaml`, reads secrets from `.env` (for `env:NAME` references), runs the container as `privileged: true`, and keeps state in the `steward-data` volume at `/var/lib/steward`. Compose has no initContainer, so run `steward db migrate` yourself once before `doctor` (retry if the running daemon momentarily holds the writer lock).
 
-### Security context (option B)
+### 5. Upgrade and rollback
 
-Nested rootless Podman needs the daemon container to run with `runAsNonRoot` (uid/gid 10001), `allowPrivilegeEscalation: true` (the setuid `newuidmap` must elevate to map the nested user namespace), `seccompProfile: Unconfined`, and `capabilities.add: [SYS_ADMIN]`; docker compose additionally mounts `/dev/fuse` for fuse-overlayfs storage. The chart and compose file request exactly this context. Worker containers inherit none of it: they run `--network=none` with no SCM token, no daemon secrets, and a separate user namespace. The daemon needs registry egress to pull the worker image into its nested storage on first use (or a pre-seeded `/var/lib/steward` volume).
+- **Helm:** bump the chart `--version` (and `image.tag`) and re-run `helm upgrade --install`; roll back with `helm history steward` and `helm rollback steward <revision>`. The `db-migrate` initContainer runs on every start.
+- **docker compose:** change `image:` to the new digest-pinned release and run `docker compose up -d`; roll back by restoring the previous image digest and running `docker compose up -d` again. Run `steward db migrate` after an upgrade.
+- The worker image (`agent.image`) is upgraded and rolled back by pointing it at the new or previous digest.
+
+The website tutorial covers full configuration, operation, and troubleshooting: <https://omagents.github.io/topics/steward/#install>.
 
 ## Minimal configuration example
 
@@ -163,14 +182,10 @@ Configuration keys:
 
 Safety: the verdict is advisory and never approves or merges a change request. Steward never authors lockfiles; they arrive inside the change request. The bot list is separate from `allowed_authors`, which authorizes ordinary review of arbitrary diffs — do not add bot accounts to `allowed_authors`. Dependency review never adds or removes labels, and forks and non-bot authors are never reviewed by this path.
 
-## Project status and implementation
+## Status
 
-The repository currently holds the approved design spec, implementation plan, and runbooks; runtime code has not been implemented yet. Implementation starts from **Task 1** in `docs/plans/2026-12-27-steward-implementation.md`. Deployment steps are in `docs/runbooks/deployment.md`.
+The MVP runtime is implemented in this repository and verified by CI on every push: unit/contract tests on Python 3.12 and 3.13 with PostgreSQL, a real rootless-podman sandbox test with the delivery image, live-provider E2E against disposable Gitea 1.22.6 and GitLab CE 17.5.2, and a kind-based Helm chart E2E. Deployment is supported **only** through the Helm chart or docker compose (no systemd unit; `pip install` is a developer workflow). Production `draft-pr` writes still require the adversarial acceptance suite and the pilot go/no-go checklist (`docs/runbooks/pilot-openstor.md`). No release has been published yet; `:canary` tracks `main`.
 
 ## License
 
 MIT — see [LICENSE](LICENSE).
-
-## Status
-
-The MVP runtime, CLI, provider adapters, SQLite/PostgreSQL store, Publisher, sandboxed Pi RPC worker, prompt/memory layer, retro flow, and safety tests are implemented in this repository. Production `draft-pr` writes still require the adversarial acceptance suite and the pilot go/no-go checklist.

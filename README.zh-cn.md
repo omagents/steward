@@ -18,6 +18,7 @@ Steward 是自托管的多仓库维护 Agent：在一台机器上部署，配置
 ## 文档
 
 - 网站概览：<https://omagents.github.io/topics/zh-cn-steward/>
+- 网站教程（安装、配置、验证、操作、故障排查）：<https://omagents.github.io/topics/zh-cn-steward/>
 - 设计规格：`docs/specs/2026-12-27-steward-design.md`
 - 实施计划：`docs/plans/2026-12-27-steward-implementation.md`
 - 部署手册：`docs/runbooks/deployment.md`
@@ -30,13 +31,21 @@ Steward 是自托管的多仓库维护 Agent：在一台机器上部署，配置
 
 Steward 以**单一容器镜像** `ghcr.io/omagents/steward` 交付，同时承担两种角色：可信的 daemon（Python 3.12 + steward + rootless Podman + Git，uid 10001）和不可信的 worker（Node + Pi + Git + `socat` + 出口 forwarder，即镜像的默认 entrypoint）。daemon 运行在自己的容器内，并通过**在 daemon 容器内嵌套 rootless Podman** 启动 worker（设计规格选项 B）。部署方式只有 Helm chart 或 docker compose；没有 systemd unit，`pip install` 只是开发者工作流，不是部署方式。
 
-**镜像标签：** 每次推送到 `main` 都会发布 `ghcr.io/omagents/steward:canary`；发布（git tag `v*`）会发布 `ghcr.io/omagents/steward:<version>` 和 `:latest`，以及 chart `ghcr.io/omagents/charts/steward:<version>`。chart 仅在发布时构建。生产环境将 `agent.image`（worker 镜像，与 daemon 是同一制品）按 digest 固定：`ghcr.io/omagents/steward@sha256:...`。
+### 1. 前置条件
 
-### Helm chart
+- 一个 Kubernetes 集群（Helm）或 Docker 宿主机（compose），其 pod/容器可以**以特权模式（privileged）**运行并使用用户命名空间。嵌套 rootless Podman 会为每个 worker 挂载全新的 procfs/sysfs，而内核只允许在 daemon 容器自身的 `/proc` 和 `/sys` 完全可见时这样做；容器运行时默认在 `/proc` 下挂载的屏蔽/只读路径会导致挂载失败（`operation not permitted`）。因此 chart 与 compose 文件把 daemon 容器以 `privileged: true` 运行，而 daemon **进程**仍以非特权的 uid/gid 10001 运行。
+- daemon 需要能访问 `ghcr.io` 镜像仓库，以便在首次使用时把 worker 镜像拉入自己的嵌套容器存储，除非 `/var/lib/steward` 卷已预先填充。
+- 用于 `/var/lib/steward` 的持久卷（状态数据库、工单、记忆、worker 存储）：chart 默认创建 10Gi PVC；compose 使用命名卷 `steward-data`。
+
+### 2. 镜像
+
+`ghcr.io/omagents/steward`：`:canary` 跟踪 `main`，每次推送都会发布（目前尚未发布任何版本）；发布（git tag `v*`）会发布 `:<version>` 和 `:latest`，以及 chart `ghcr.io/omagents/charts/steward:<version>`，chart 仅在发布时构建。生产环境请把 `agent.image`（worker 镜像，与 daemon 是同一制品）按 digest 固定：`ghcr.io/omagents/steward@sha256:...`。
+
+### 3. 使用 Helm 安装
 
 ```bash
 helm upgrade --install steward oci://ghcr.io/omagents/charts/steward --version <v> -f values.yaml
-kubectl logs -f deploy/steward
+kubectl exec deploy/steward -c steward -- steward doctor --config /etc/steward/steward.yaml
 ```
 
 最简 `values.yaml`（默认值见 `charts/steward/values.yaml`）：
@@ -64,17 +73,27 @@ persistence:
   size: 10Gi
 ```
 
-### docker compose
+`config` 会原样渲染为 ConfigMap 并挂载到 `/etc/steward/steward.yaml`；`secrets`（或 `existingSecret`）会注入为容器环境变量，供 `config` 中的 `env:NAME` 引用解析。chart 每次启动都会在 initContainer 中运行 `steward db migrate`，只部署一个副本（`Recreate`），并把 PVC 挂载到 `/var/lib/steward`。
+
+### 4. 使用 docker compose 安装
 
 ```bash
-docker compose -f deploy/compose/docker-compose.yaml up -d
+cp deploy/compose/docker-compose.yaml .     # 生产环境请固定镜像 digest
+# 创建 ./steward.yaml（见下方“最简配置示例”）和包含 env:NAME 所引用 secret 的 .env
+docker compose up -d
+docker compose exec steward steward db migrate --config /etc/steward/steward.yaml
+docker compose exec steward steward doctor --config /etc/steward/steward.yaml
 ```
 
-compose 文件把 `./steward.yaml` 只读挂载到 `/etc/steward/steward.yaml`，从 `.env` 读取 secret（供 `env:NAME` 引用），状态保存在 `steward-data` 卷的 `/var/lib/steward`。生产环境请按 digest 固定镜像。
+compose 文件把 `./steward.yaml` 只读挂载到 `/etc/steward/steward.yaml`，从 `.env` 读取 secret（供 `env:NAME` 引用），以 `privileged: true` 运行容器，并把状态保存在 `steward-data` 卷的 `/var/lib/steward`。compose 没有 initContainer，因此请在 `doctor` 之前自行运行一次 `steward db migrate`（如果运行中的 daemon 恰好持有写锁，请重试）。
 
-### 安全上下文（选项 B）
+### 5. 升级与回滚
 
-嵌套 rootless Podman 要求 daemon 容器以 `runAsNonRoot`（uid/gid 10001）、`allowPrivilegeEscalation: true`（setuid `newuidmap` 必须提权才能映射嵌套的用户命名空间）、`seccompProfile: Unconfined`、`capabilities.add: [SYS_ADMIN]` 运行；docker compose 还需挂载 `/dev/fuse` 以使用 fuse-overlayfs 存储。chart 与 compose 文件请求的正是这一上下文。worker 容器不继承其中任何一项：它们以 `--network=none` 运行，没有 SCM token、没有 daemon secret，并使用独立的用户命名空间。daemon 需要能访问镜像仓库，才能在首次使用时把 worker 镜像拉入嵌套存储（或者预先填充 `/var/lib/steward` 卷）。
+- **Helm：** 提升 chart 的 `--version`（以及 `image.tag`）后重新执行 `helm upgrade --install`；回滚使用 `helm history steward` 和 `helm rollback steward <revision>`。`db-migrate` initContainer 每次启动都会运行。
+- **docker compose：** 把 `image:` 改为新的按 digest 固定的 release 版本并执行 `docker compose up -d`；回滚时恢复上一个镜像 digest 并再次执行 `docker compose up -d`。升级后请运行 `steward db migrate`。
+- worker 镜像（`agent.image`）的升级与回滚通过把它指向新的或先前的 digest 完成。
+
+完整配置、操作与故障排查见网站教程：<https://omagents.github.io/topics/zh-cn-steward/>。
 
 ## 最简配置示例
 
@@ -163,14 +182,10 @@ Steward 可以评审由 Dependabot、Renovate 等 bot 账号发起的依赖升�
 
 安全说明：该结论仅为建议，永远不会 approve 或合并变更请求。Steward 从不编写 lockfile；lockfile 随变更请求一起提供。bot 列表独立于 `allowed_authors`——后者授权对任意 diff 的常规评审——请勿将 bot 账号加入 `allowed_authors`。依赖评审从不添加或移除 label；fork 以及非 bot 作者的变更请求永远不会走这条评审路径。
 
-## 项目状态与实施
+## 状态
 
-仓库目前包含已批准的设计规格、实施计划和运维手册；运行时代码尚未实现。实施从 `docs/plans/2026-12-27-steward-implementation.md` 的 **Task 1** 开始。部署步骤见 `docs/runbooks/deployment.md`。
+MVP 运行时已在本仓库实现，并由 CI 在每次推送时验证：Python 3.12 与 3.13 上带 PostgreSQL 的单元/契约测试、使用交付镜像的真实 rootless-podman 沙箱测试、针对一次性 Gitea 1.22.6 和 GitLab CE 17.5.2 的真实 provider E2E，以及基于 kind 的 Helm chart E2E。部署**仅**支持 Helm chart 或 docker compose（没有 systemd unit；`pip install` 只是开发者工作流）。生产环境的 `draft-pr` 写入仍需通过对抗验收测试套件与试点 go/no-go 清单（`docs/runbooks/pilot-openstor.md`）。目前尚未发布任何版本；`:canary` 跟踪 `main`。
 
 ## 许可证
 
 MIT —— 详见 [LICENSE](LICENSE)。
-
-## 当前状态
-
-本仓库已实现 MVP 运行时、CLI、provider 适配器、SQLite/PostgreSQL 存储、Publisher、沙箱化 Pi RPC worker、提示词与记忆层、retro 流程及安全测试。生产环境的 `draft-pr` 写入仍需通过对抗验收测试套件与试点 go/no-go 清单。

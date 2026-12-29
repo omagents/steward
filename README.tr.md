@@ -18,6 +18,7 @@ Steward, kendi kendine barındırılan çoklu depo bakım ajanıdır. Tek bir ma
 ## Belgeler
 
 - Web sitesi genel bakış: <https://omagents.github.io/topics/tr-steward/>
+- Web sitesi eğitimi (kurulum, yapılandırma, doğrulama, işletme, sorun giderme): <https://omagents.github.io/topics/tr-steward/>
 - Tasarım belirtimi: `docs/specs/2026-12-27-steward-design.md`
 - Uygulama planı: `docs/plans/2026-12-27-steward-implementation.md`
 - Dağıtım kılavuzu: `docs/runbooks/deployment.md`
@@ -30,13 +31,21 @@ Steward, kendi kendine barındırılan çoklu depo bakım ajanıdır. Tek bir ma
 
 Steward, güvenilir daemon (Python 3.12 + steward + rootless Podman + Git, uid 10001) ve güvenilmeyen worker (Node + Pi + Git + `socat` + egress forwarder; imajın varsayılan entrypoint'i) rollerini birlikte üstlenen **tek bir konteyner imajı** `ghcr.io/omagents/steward` olarak dağıtılır. Daemon kendi konteynerinde çalışır ve worker'ları **daemon konteyneri içinde iç içe rootless Podman** ile başlatır (tasarım belirtimi seçenek B). Dağıtım yalnızca Helm chart veya docker compose ile yapılır; systemd unit yoktur ve `pip install` bir geliştirici iş akışıdır, dağıtım yöntemi değildir.
 
-**İmaj etiketleri:** `main` dalına her push `ghcr.io/omagents/steward:canary` imajını yayımlar. Bir sürüm (git etiketi `v*`) `ghcr.io/omagents/steward:<version>` ve `:latest` imajlarını ve `ghcr.io/omagents/charts/steward:<version>` chart'ını yayımlar. Chart yalnızca sürümde oluşturulur. Üretimde `agent.image` (worker imajı; daemon ile aynı artefakt) digest ile sabitlenir: `ghcr.io/omagents/steward@sha256:...`.
+### 1. Ön koşullar
 
-### Helm chart
+- Pod'ları/konteynerleri **ayrıcalıklı modda (privileged)** ve kullanıcı ad alanlarıyla çalıştırabilen bir Kubernetes kümesi (Helm) veya Docker ana makinesi (compose). İç içe rootless Podman her worker için yeni bir procfs/sysfs bağlar; çekirdek buna yalnızca daemon konteynerinin kendi `/proc` ve `/sys` dizinleri tamamen görünürken izin verir. Konteyner çalışma zamanlarının `/proc` altına varsayılan olarak bağladığı maskelenmiş/salt okunur yollar bunu engeller (`operation not permitted`). Bu nedenle chart ve compose dosyası daemon konteynerini `privileged: true` olarak çalıştırır; ancak daemon **süreci** yine de ayrıcalıksız uid/gid 10001 olarak çalışır.
+- Daemon'dan `ghcr.io` kayıt defterine ağ erişimi. `/var/lib/steward` birimi önceden doldurulmamışsa, worker imajını ilk kullanımda iç içe konteyner depolamasına çekmek için gereklidir.
+- `/var/lib/steward` için kalıcı bir birim (durum veritabanı, ticket'lar, bellek, worker depolaması). Chart varsayılan olarak 10Gi PVC oluşturur; compose `steward-data` adlı birimi kullanır.
+
+### 2. İmaj
+
+`ghcr.io/omagents/steward`: `:canary` `main` dalını izler ve her push'ta yayımlanır (henüz yayımlanmış bir sürüm yoktur). Bir sürüm (git etiketi `v*`) `:<version>` ve `:latest` imajlarını ve `ghcr.io/omagents/charts/steward:<version>` chart'ını yayımlar; chart yalnızca sürümde oluşturulur. Üretimde `agent.image` (worker imajı; daemon ile aynı artefakt) digest ile sabitlenir: `ghcr.io/omagents/steward@sha256:...`.
+
+### 3. Helm ile kurulum
 
 ```bash
 helm upgrade --install steward oci://ghcr.io/omagents/charts/steward --version <v> -f values.yaml
-kubectl logs -f deploy/steward
+kubectl exec deploy/steward -c steward -- steward doctor --config /etc/steward/steward.yaml
 ```
 
 Asgari `values.yaml` (varsayılanlar `charts/steward/values.yaml` içinde):
@@ -64,17 +73,27 @@ persistence:
   size: 10Gi
 ```
 
-### docker compose
+`config` olduğu gibi bir ConfigMap olarak işlenir ve `/etc/steward/steward.yaml` altına bağlanır; `secrets` (veya bir `existingSecret`) konteyner ortam değişkenleri olarak enjekte edilir ve `config` içindeki `env:NAME` referansları bunları çözer. Chart her başlatmada bir initContainer'da `steward db migrate` çalıştırır, tam olarak tek replika (`Recreate`) dağıtır ve PVC'yi `/var/lib/steward` altına bağlar.
+
+### 4. docker compose ile kurulum
 
 ```bash
-docker compose -f deploy/compose/docker-compose.yaml up -d
+cp deploy/compose/docker-compose.yaml .     # üretimde imaj digest'ini sabitleyin
+# ./steward.yaml (aşağıdaki "En küçük yapılandırma örneği" bölümüne bakın) ve env:NAME ile başvurulan secret'ları içeren .env dosyasını oluşturun
+docker compose up -d
+docker compose exec steward steward db migrate --config /etc/steward/steward.yaml
+docker compose exec steward steward doctor --config /etc/steward/steward.yaml
 ```
 
-Compose dosyası `./steward.yaml` dosyasını `/etc/steward/steward.yaml` olarak salt okunur bağlar, secret'ları `.env` dosyasından okur (`env:NAME` referansları için) ve durumu `steward-data` biriminde `/var/lib/steward` altında tutar. Üretimde imajı digest ile sabitleyin.
+Compose dosyası `./steward.yaml` dosyasını `/etc/steward/steward.yaml` olarak salt okunur bağlar, secret'ları `.env` dosyasından okur (`env:NAME` referansları için), konteyneri `privileged: true` olarak çalıştırır ve durumu `steward-data` biriminde `/var/lib/steward` altında tutar. Compose'ta initContainer yoktur; bu nedenle `doctor` öncesinde `steward db migrate` komutunu bir kez kendiniz çalıştırın (çalışan daemon o anda yazma kilidini tutuyorsa yeniden deneyin).
 
-### Güvenlik bağlamı (seçenek B)
+### 5. Yükseltme ve geri alma
 
-İç içe rootless Podman, daemon konteynerinin `runAsNonRoot` (uid/gid 10001), `allowPrivilegeEscalation: true` (setuid `newuidmap` iç içe kullanıcı ad alanını eşlemek için yükselmelidir), `seccompProfile: Unconfined` ve `capabilities.add: [SYS_ADMIN]` ile çalıştırılmasını gerektirir; docker compose ayrıca fuse-overlayfs depolaması için `/dev/fuse` bağlar. Chart ve compose dosyası tam olarak bu bağlamı ister. Worker konteynerleri bunların hiçbirini miras almaz: `--network=none` ile çalışır, SCM token'ı veya daemon sırrı taşımaz ve ayrı bir kullanıcı ad alanı kullanır. Daemon, worker imajını ilk kullanımda iç içe depolamasına çekmek için kayıt defterine (registry) ağ erişimine ihtiyaç duyar (veya önceden doldurulmuş bir `/var/lib/steward` birimi gereklidir).
+- **Helm:** chart'ın `--version` değerini (ve `image.tag` değerini) yükseltip `helm upgrade --install` komutunu yeniden çalıştırın; geri almak için `helm history steward` ve `helm rollback steward <revision>` kullanın. `db-migrate` initContainer'ı her başlatmada çalışır.
+- **docker compose:** `image:` değerini yeni, digest ile sabitlenmiş sürüme değiştirin ve `docker compose up -d` çalıştırın; geri almak için önceki imaj digest'ini geri yükleyip `docker compose up -d` komutunu yeniden çalıştırın. Yükseltmeden sonra `steward db migrate` çalıştırın.
+- Worker imajı (`agent.image`), yeni veya önceki digest'i gösterecek şekilde değiştirilerek yükseltilir ve geri alınır.
+
+Tam yapılandırma, işletme ve sorun giderme için web sitesi eğitimine bakın: <https://omagents.github.io/topics/tr-steward/>.
 
 ## En küçük yapılandırma örneği
 
@@ -163,14 +182,10 @@ Yapılandırma anahtarları:
 
 Güvenlik: karar tavsiye niteliğindedir ve bir değişiklik isteğini asla onaylamaz veya birleştirmez. Steward hiçbir zaman lockfile yazmaz; lockfile'lar değişiklik isteği içinde gelir. Bot listesi `allowed_authors` listesinden ayrıdır; `allowed_authors` rastgele diff'lerin normal incelemesini yetkilendirir, bu nedenle bot hesaplarını `allowed_authors` listesine eklemeyin. Bağımlılık incelemesi hiçbir zaman label eklemez veya kaldırmaz; fork'lar ve bot olmayan yazarlar bu yol üzerinden asla incelenmez.
 
-## Proje durumu ve uygulama
+## Durum
 
-Depoda şu anda onaylanmış tasarım belirtimi, uygulama planı ve kılavuzlar bulunmaktadır; çalışma zamanı kodu henüz uygulanmamıştır. Uygulama `docs/plans/2026-12-27-steward-implementation.md` içindeki **Task 1**'den başlar. Dağıtım adımları `docs/runbooks/deployment.md` içindedir.
+MVP çalışma zamanı bu depoda uygulanmıştır ve her push'ta CI ile doğrulanır: Python 3.12 ve 3.13 üzerinde PostgreSQL ile birim/sözleşme testleri, dağıtım imajıyla gerçek bir rootless-podman sandbox testi, tek kullanımlık Gitea 1.22.6 ve GitLab CE 17.5.2 üzerinde gerçek sağlayıcı E2E'si ve kind tabanlı bir Helm chart E2E'si. Dağıtım **yalnızca** Helm chart veya docker compose aracılığıyla desteklenir (systemd unit yoktur; `pip install` bir geliştirici iş akışıdır). Üretim `draft-pr` yazmaları hâlâ saldırgan kabul test paketini ve pilot go/no-go kontrol listesini (`docs/runbooks/pilot-openstor.md`) geçmek zorundadır. Henüz yayımlanmış bir sürüm yoktur; `:canary` `main` dalını izler.
 
 ## Lisans
 
 MIT — bkz. [LICENSE](LICENSE).
-
-## Durum
-
-Bu depoda MVP çalışma zamanı, CLI, sağlayıcı bağdaştırıcıları, SQLite/PostgreSQL deposu, Publisher, sandboxed Pi RPC worker, prompt/bellek katmanı, retro akışı ve güvenlik testleri uygulanmıştır. Üretim `draft-pr` yazımları hâlâ saldırgan kabul test paketini ve pilot go/no-go kontrol listesini geçmek zorundadır.

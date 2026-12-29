@@ -18,6 +18,7 @@ Steward는 자체 호스팅 멀티 리포지토리 유지보수 에이전트입�
 ## 문서
 
 - 웹사이트 개요: <https://omagents.github.io/topics/ko-steward/>
+- 웹사이트 튜토리얼(설치, 구성, 검증, 운영, 문제 해결): <https://omagents.github.io/topics/ko-steward/>
 - 설계 사양: `docs/specs/2026-12-27-steward-design.md`
 - 구현 계획: `docs/plans/2026-12-27-steward-implementation.md`
 - 배포 런북: `docs/runbooks/deployment.md`
@@ -30,13 +31,21 @@ Steward는 자체 호스팅 멀티 리포지토리 유지보수 에이전트입�
 
 Steward는 **하나의 컨테이너 이미지** `ghcr.io/omagents/steward`로 배포되며, 신뢰할 수 있는 daemon(Python 3.12 + steward + rootless Podman + Git, uid 10001)과 신뢰할 수 없는 worker(Node + Pi + Git + `socat` + egress forwarder, 이미지의 기본 entrypoint) 역할을 모두 담당합니다. daemon은 자체 컨테이너 안에서 실행되고, **daemon 컨테이너 안에 중첩된 rootless Podman**으로 worker를 시작합니다(설계 사양 옵션 B). 배포 방법은 Helm chart 또는 docker compose뿐이며, systemd unit은 없고 `pip install`은 개발자 워크플로일 뿐 배포 방법이 아닙니다.
 
-**이미지 태그:** `main`에 push할 때마다 `ghcr.io/omagents/steward:canary`가 공개됩니다. 릴리스(git tag `v*`)에서는 `ghcr.io/omagents/steward:<version>`과 `:latest`, 그리고 chart `ghcr.io/omagents/charts/steward:<version>`이 공개됩니다. chart는 릴리스 시에만 빌드됩니다. 프로덕션에서는 `agent.image`(worker 이미지, daemon과 동일한 아티팩트)를 digest로 고정합니다: `ghcr.io/omagents/steward@sha256:...`.
+### 1. 사전 조건
 
-### Helm chart
+- pod/컨테이너를 **특권 모드(privileged)**와 사용자 네임스페이스로 실행할 수 있는 Kubernetes 클러스터(Helm) 또는 Docker 호스트(compose). 중첩 rootless Podman은 worker마다 새로운 procfs/sysfs를 마운트하는데, 커널은 daemon 컨테이너 자체의 `/proc`와 `/sys`가 완전히 보일 때만 이를 허용합니다. 컨테이너 런타임이 기본적으로 `/proc` 아래에 마운트하는 마스크된/읽기 전용 경로가 있으면 마운트가 실패합니다(`operation not permitted`). 따라서 chart와 compose 파일은 daemon 컨테이너를 `privileged: true`로 실행하지만, daemon **프로세스** 자체는 여전히 비특권 uid/gid 10001로 실행됩니다.
+- daemon에서 `ghcr.io`로의 레지스트리 접근. `/var/lib/steward` 볼륨을 미리 채워 두지 않은 경우, 처음 사용할 때 worker 이미지를 중첩 컨테이너 저장소로 pull하기 위해 필요합니다.
+- `/var/lib/steward`용 영구 볼륨(상태 데이터베이스, 티켓, 메모리, worker 저장소). chart는 기본적으로 10Gi PVC를 만들고, compose는 이름 있는 볼륨 `steward-data`를 사용합니다.
+
+### 2. 이미지
+
+`ghcr.io/omagents/steward`: `:canary`는 `main`을 추적하며 push마다 공개됩니다(아직 공개된 릴리스는 없습니다). 릴리스(git tag `v*`)에서는 `:<version>`과 `:latest`, 그리고 chart `ghcr.io/omagents/charts/steward:<version>`이 공개되며, chart는 릴리스 시에만 빌드됩니다. 프로덕션에서는 `agent.image`(worker 이미지, daemon과 동일한 아티팩트)를 digest로 고정합니다: `ghcr.io/omagents/steward@sha256:...`.
+
+### 3. Helm으로 설치
 
 ```bash
 helm upgrade --install steward oci://ghcr.io/omagents/charts/steward --version <v> -f values.yaml
-kubectl logs -f deploy/steward
+kubectl exec deploy/steward -c steward -- steward doctor --config /etc/steward/steward.yaml
 ```
 
 최소 `values.yaml`(기본값은 `charts/steward/values.yaml`):
@@ -64,17 +73,27 @@ persistence:
   size: 10Gi
 ```
 
-### docker compose
+`config`는 그대로 ConfigMap으로 렌더링되어 `/etc/steward/steward.yaml`에 마운트됩니다. `secrets`(또는 `existingSecret`)는 컨테이너 환경 변수로 주입되며, `config` 안의 `env:NAME` 참조가 이를 해석합니다. chart는 시작할 때마다 initContainer에서 `steward db migrate`를 실행하고, 레플리카를 하나만(`Recreate`) 배포하며, PVC를 `/var/lib/steward`에 마운트합니다.
+
+### 4. docker compose로 설치
 
 ```bash
-docker compose -f deploy/compose/docker-compose.yaml up -d
+cp deploy/compose/docker-compose.yaml .     # 프로덕션에서는 이미지 digest를 고정하세요
+# ./steward.yaml(아래 "최소 구성 예시" 참조)과 env:NAME이 참조하는 secret이 담긴 .env를 생성
+docker compose up -d
+docker compose exec steward steward db migrate --config /etc/steward/steward.yaml
+docker compose exec steward steward doctor --config /etc/steward/steward.yaml
 ```
 
-compose 파일은 `./steward.yaml`을 `/etc/steward/steward.yaml`에 읽기 전용으로 마운트하고, `.env`에서 secret을 읽어(`env:NAME` 참조용) 상태를 `steward-data` 볼륨의 `/var/lib/steward`에 저장합니다. 프로덕션에서는 이미지를 digest로 고정하세요.
+compose 파일은 `./steward.yaml`을 `/etc/steward/steward.yaml`에 읽기 전용으로 마운트하고, `.env`에서 secret을 읽어(`env:NAME` 참조용) 컨테이너를 `privileged: true`로 실행하며, 상태를 `steward-data` 볼륨의 `/var/lib/steward`에 저장합니다. compose에는 initContainer가 없으므로 `doctor` 전에 `steward db migrate`를 직접 한 번 실행하세요(실행 중인 daemon이 일시적으로 쓰기 잠금을 보유하고 있으면 다시 시도합니다).
 
-### 보안 컨텍스트(옵션 B)
+### 5. 업그레이드와 롤백
 
-중첩 rootless Podman은 daemon 컨테이너가 `runAsNonRoot`(uid/gid 10001), `allowPrivilegeEscalation: true`(setuid `newuidmap`이 중첩된 사용자 네임스페이스를 매핑하기 위해 권한 상승해야 함), `seccompProfile: Unconfined`, `capabilities.add: [SYS_ADMIN]`로 실행되어야 합니다. docker compose는 추가로 fuse-overlayfs 저장소를 위해 `/dev/fuse`를 마운트합니다. chart와 compose 파일이 요청하는 것이 바로 이 컨텍스트입니다. worker 컨테이너는 이 중 어느 것도 상속하지 않습니다. `--network=none`으로 실행되고 SCM token이나 daemon 비밀 정보 없이 별도의 사용자 네임스페이스를 사용합니다. daemon은 처음 사용할 때 worker 이미지를 중첩 저장소로 pull해야 하므로 레지스트리에 대한 네트워크 접근이 필요합니다(또는 `/var/lib/steward` 볼륨을 미리 채워 둡니다).
+- **Helm:** chart의 `--version`(과 `image.tag`)을 올린 뒤 `helm upgrade --install`을 다시 실행합니다. 롤백은 `helm history steward`와 `helm rollback steward <revision>`으로 합니다. `db-migrate` initContainer는 시작할 때마다 실행됩니다.
+- **docker compose:** `image:`를 새 digest 고정 릴리스로 바꾸고 `docker compose up -d`를 실행합니다. 롤백은 이전 이미지 digest로 되돌린 뒤 `docker compose up -d`를 다시 실행합니다. 업그레이드 후에는 `steward db migrate`를 실행하세요.
+- worker 이미지(`agent.image`)는 새 digest 또는 이전 digest를 가리키도록 바꿔 업그레이드하고 롤백합니다.
+
+전체 구성, 운영, 문제 해결은 웹사이트 튜토리얼을 참고하세요: <https://omagents.github.io/topics/ko-steward/>.
 
 ## 최소 구성 예시
 
@@ -163,14 +182,10 @@ Steward는 Dependabot, Renovate 같은 bot 계정이 연 의존성 업그레이�
 
 안전성: 판정은 참고용이며 변경 요청을 approve하거나 merge하지 않습니다. Steward는 lockfile을 직접 작성하지 않으며 lockfile은 변경 요청에 포함되어 들어옵니다. bot 목록은 `allowed_authors`와 별개입니다. `allowed_authors`는 임의의 diff에 대한 일반 리뷰를 권한을 부여하므로 bot 계정을 `allowed_authors`에 추가하지 마세요. 의존성 리뷰는 label을 추가하거나 제거하지 않으며, fork와 bot이 아닌 작성자의 변경 요청은 이 경로로 리뷰되지 않습니다.
 
-## 프로젝트 상태와 구현
+## 상태
 
-현재 리포지토리에는 승인된 설계 사양, 구현 계획, 런북이 포함되어 있으며 런타임 코드는 아직 구현되지 않았습니다. 구현은 `docs/plans/2026-12-27-steward-implementation.md`의 **Task 1**부터 시작합니다. 배포 단계는 `docs/runbooks/deployment.md`를 참고하세요.
+MVP 런타임은 이 저장소에 구현되어 있으며 push마다 CI로 검증됩니다. Python 3.12와 3.13에서 PostgreSQL을 사용하는 단위/계약 테스트, 배포 이미지를 사용한 실제 rootless-podman 샌드박스 테스트, 일회용 Gitea 1.22.6 및 GitLab CE 17.5.2에 대한 실제 공급자 E2E, kind 기반 Helm chart E2E입니다. 배포는 Helm chart 또는 docker compose의**만** 지원됩니다(systemd unit은 없으며 `pip install`은 개발자 워크플로입니다). 프로덕션 `draft-pr` 쓰기는 여전히 적대적 수용 테스트 스위트와 파일럿 go/no-go 체크리스트(`docs/runbooks/pilot-openstor.md`)를 통과해야 합니다. 아직 공개된 릴리스는 없으며 `:canary`는 `main`을 추적합니다.
 
 ## 라이선스
 
 MIT — [LICENSE](LICENSE) 참고.
-
-## 상태
-
-이 저장소에는 MVP 런타임, CLI, 공급자 어댑터, SQLite/PostgreSQL 저장소, Publisher, 샌드박스 Pi RPC 워커, 프롬프트/메모리 계층, retro 흐름 및 안전성 테스트가 구현되어 있습니다. 프로덕션 `draft-pr` 쓰기는 여전히 적대적 수용 테스트 스위트와 파일럿 go/no-go 체크리스트를 통과해야 합니다.
