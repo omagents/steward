@@ -41,7 +41,17 @@ Steward, güvenilir daemon (Python 3.12 + steward + rootless Podman + Git, uid 1
 
 `ghcr.io/omagents/steward`: `:canary` `main` dalını izler ve her push'ta yayımlanır (henüz yayımlanmış bir sürüm yoktur). Bir sürüm (git etiketi `v*`) `:<version>` ve `:latest` imajlarını ve `ghcr.io/omagents/charts/steward:<version>` chart'ını yayımlar; chart yalnızca sürümde oluşturulur. Üretimde `agent.image` (worker imajı; daemon ile aynı artefakt) digest ile sabitlenir: `ghcr.io/omagents/steward@sha256:...`.
 
-### 3. Helm ile kurulum
+### 3. Tek satır kurulum (docker compose)
+
+[`deploy/install.sh`](https://github.com/omagents/steward/blob/main/deploy/install.sh), Steward'ı varsayılan olarak `observe` modunda başlatır; bu mod yalnızca sağlayıcıdan okur ve depoya asla yazmaz. `steward.yaml` ve `docker-compose.yaml` dosyalarını işler, secret'ları yazdırmadan `.env` dosyasını `0600` modunda yazar, yapılandırmayı doğrular, imajı çeker, `steward db migrate` çalıştırır, daemon'u `up -d` ile başlatır, `steward doctor` çalıştırır ve yeniden çalıştırmak güvenlidir.
+
+```bash
+STEWARD_REPO_URL=... STEWARD_REPO_TOKEN=... STEWARD_MODEL_API_KEY=... curl -fsSL https://raw.githubusercontent.com/omagents/steward/main/deploy/install.sh | bash
+```
+
+Gerekli: `STEWARD_REPO_URL` (bir veya daha fazla depo URL'si, boşlukla ayrılmış), `STEWARD_REPO_TOKEN`, `STEWARD_MODEL_API_KEY`; hiçbir şey sorulmaz. Varsayılanlar: `STEWARD_MODE=observe`, `STEWARD_PROVIDER=github`, `STEWARD_IMAGE=ghcr.io/omagents/steward:canary`, `STEWARD_INSTALL_DIR=./steward`. Yazmaları etkinleştirmek için gerekli değişkenlere ek olarak `STEWARD_MODE=draft-pr STEWARD_REQUIRED_CHECKS=<check names>` (geçmesi gereken platform CI kontrol adları) ile yeniden çalıştırın ve pilot go/no-go listesini (`docs/runbooks/pilot-openstor.md`) tamamlayın. Aşağıdaki Helm ve docker compose adımları manuel alternatiflerdir.
+
+### 4. Helm ile kurulum
 
 ```bash
 helm upgrade --install steward oci://ghcr.io/omagents/charts/steward --version <v> -f values.yaml
@@ -75,7 +85,7 @@ persistence:
 
 `config` olduğu gibi bir ConfigMap olarak işlenir ve `/etc/steward/steward.yaml` altına bağlanır; `secrets` (veya bir `existingSecret`) konteyner ortam değişkenleri olarak enjekte edilir ve `config` içindeki `env:NAME` referansları bunları çözer. Chart her başlatmada bir initContainer'da `steward db migrate` çalıştırır, tam olarak tek replika (`Recreate`) dağıtır ve PVC'yi `/var/lib/steward` altına bağlar.
 
-### 4. docker compose ile kurulum
+### 5. docker compose ile kurulum
 
 ```bash
 cp deploy/compose/docker-compose.yaml .     # üretimde imaj digest'ini sabitleyin
@@ -87,7 +97,7 @@ docker compose exec steward steward doctor --config /etc/steward/steward.yaml
 
 Compose dosyası `./steward.yaml` dosyasını `/etc/steward/steward.yaml` olarak salt okunur bağlar, secret'ları `.env` dosyasından okur (`env:NAME` referansları için), konteyneri `privileged: true` olarak çalıştırır ve durumu `steward-data` biriminde `/var/lib/steward` altında tutar. Compose'ta initContainer yoktur; bu nedenle `doctor` öncesinde `steward db migrate` komutunu bir kez kendiniz çalıştırın (çalışan daemon o anda yazma kilidini tutuyorsa yeniden deneyin).
 
-### 5. Yükseltme ve geri alma
+### 6. Yükseltme ve geri alma
 
 - **Helm:** chart'ın `--version` değerini (ve `image.tag` değerini) yükseltip `helm upgrade --install` komutunu yeniden çalıştırın; geri almak için `helm history steward` ve `helm rollback steward <revision>` kullanın. `db-migrate` initContainer'ı her başlatmada çalışır.
 - **docker compose:** `image:` değerini yeni, digest ile sabitlenmiş sürüme değiştirin ve `docker compose up -d` çalıştırın; geri almak için önceki imaj digest'ini geri yükleyip `docker compose up -d` komutunu yeniden çalıştırın. Yükseltmeden sonra `steward db migrate` çalıştırın.

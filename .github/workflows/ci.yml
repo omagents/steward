@@ -241,6 +241,11 @@ jobs:
           export STEWARD_REPO_TOKEN="$STEWARD_E2E_GITEA_TOKEN"
           export STEWARD_MODEL_API_KEY="install-e2e-placeholder"
           export STEWARD_INSTALL_DIR="$RUNNER_TEMP/steward-install"
+          # The Gitea service publishes on the runner host; with host networking the
+          # container's 127.0.0.1:3000 reaches it (and loopback HTTP is allowed by
+          # the config loader). Production uses a reachable https:// provider URL.
+          printf 'services:\n  steward:\n    network_mode: host\n' > "$RUNNER_TEMP/compose-host.yml"
+          export STEWARD_COMPOSE_OVERRIDE="$RUNNER_TEMP/compose-host.yml"
           bash deploy/install.sh
           docker compose -f "$RUNNER_TEMP/steward-install/docker-compose.yaml" exec steward steward scan --config /etc/steward/steward.yaml | head -c 400
           echo

@@ -41,7 +41,17 @@ Steward is distributed as **one container image**, `ghcr.io/omagents/steward`, t
 
 `ghcr.io/omagents/steward`: `:canary` tracks `main` and is published on every push (no release has been published yet); a release (git tag `v*`) publishes `:<version>` and `:latest` together with the chart `ghcr.io/omagents/charts/steward:<version>`, and the chart is built only on release. In production, pin `agent.image` — the worker image, the same artifact as the daemon — by digest: `ghcr.io/omagents/steward@sha256:...`.
 
-### 3. Install with Helm
+### 3. One-line installer (docker compose)
+
+[`deploy/install.sh`](https://github.com/omagents/steward/blob/main/deploy/install.sh) starts Steward in `observe` mode by default, which only reads from the provider and never writes to a repository. It renders `steward.yaml` and `docker-compose.yaml`, writes `.env` with mode `0600` without echoing secrets, validates the configuration, pulls the image, runs `steward db migrate`, starts the daemon with `up -d`, runs `steward doctor`, and is safe to re-run.
+
+```bash
+STEWARD_REPO_URL=... STEWARD_REPO_TOKEN=... STEWARD_MODEL_API_KEY=... curl -fsSL https://raw.githubusercontent.com/omagents/steward/main/deploy/install.sh | bash
+```
+
+Required: `STEWARD_REPO_URL` (one or more repository URLs, space-separated), `STEWARD_REPO_TOKEN`, and `STEWARD_MODEL_API_KEY`; nothing is prompted. Defaults: `STEWARD_MODE=observe`, `STEWARD_PROVIDER=github`, `STEWARD_IMAGE=ghcr.io/omagents/steward:canary`, `STEWARD_INSTALL_DIR=./steward`. To allow writes, re-run with `STEWARD_MODE=draft-pr STEWARD_REQUIRED_CHECKS=<check names>` (the platform CI check names that must pass) in addition to the required variables, after the pilot go/no-go checklist (`docs/runbooks/pilot-openstor.md`). The Helm and docker compose steps below remain the manual alternatives.
+
+### 4. Install with Helm
 
 ```bash
 helm upgrade --install steward oci://ghcr.io/omagents/charts/steward --version <v> -f values.yaml
@@ -75,7 +85,7 @@ persistence:
 
 `config` is rendered verbatim into a ConfigMap mounted at `/etc/steward/steward.yaml`; `secrets` (or an `existingSecret`) becomes the container environment that `env:NAME` references in `config` resolve against. The chart runs `steward db migrate` in an initContainer on every start, deploys exactly one replica (`Recreate`), and mounts the PVC at `/var/lib/steward`.
 
-### 4. Install with docker compose
+### 5. Install with docker compose
 
 ```bash
 cp deploy/compose/docker-compose.yaml .     # pin the image digest for production
@@ -87,7 +97,7 @@ docker compose exec steward steward doctor --config /etc/steward/steward.yaml
 
 The compose file mounts `./steward.yaml` read-only at `/etc/steward/steward.yaml`, reads secrets from `.env` (for `env:NAME` references), runs the container as `privileged: true`, and keeps state in the `steward-data` volume at `/var/lib/steward`. Compose has no initContainer, so run `steward db migrate` yourself once before `doctor` (retry if the running daemon momentarily holds the writer lock).
 
-### 5. Upgrade and rollback
+### 6. Upgrade and rollback
 
 - **Helm:** bump the chart `--version` (and `image.tag`) and re-run `helm upgrade --install`; roll back with `helm history steward` and `helm rollback steward <revision>`. The `db-migrate` initContainer runs on every start.
 - **docker compose:** change `image:` to the new digest-pinned release and run `docker compose up -d`; roll back by restoring the previous image digest and running `docker compose up -d` again. Run `steward db migrate` after an upgrade.

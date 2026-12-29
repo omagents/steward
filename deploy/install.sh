@@ -22,6 +22,8 @@
 #            (default openai-responses), STEWARD_MODEL (default gpt-5.4),
 #            STEWARD_AGENT_PROVIDER (default openai), STEWARD_LOG_LEVEL (default info)
 #            STEWARD_NO_START=1  render and validate only (no docker commands)
+#            STEWARD_COMPOSE_OVERRIDE  path of an extra compose file appended with -f
+#                                  (e.g. a network or storage override)
 set -euo pipefail
 
 IMAGE="${STEWARD_IMAGE:-ghcr.io/omagents/steward:canary}"
@@ -208,21 +210,26 @@ fi
 
 command -v docker >/dev/null || { echo "error: docker is required (https://docs.docker.com/engine/install/)" >&2; exit 2; }
 docker compose version >/dev/null 2>&1 || { echo "error: the docker compose plugin is required" >&2; exit 2; }
+COMPOSE=(docker compose -f docker-compose.yaml)
+if [ -n "${STEWARD_COMPOSE_OVERRIDE:-}" ]; then
+  [ -f "$STEWARD_COMPOSE_OVERRIDE" ] || { echo "error: STEWARD_COMPOSE_OVERRIDE file not found: $STEWARD_COMPOSE_OVERRIDE" >&2; exit 2; }
+  COMPOSE+=(-f "$(realpath "$STEWARD_COMPOSE_OVERRIDE")")
+fi
 
 echo "==> pulling $IMAGE"
-docker compose -f docker-compose.yaml pull --quiet
+"${COMPOSE[@]}" pull --quiet
 
 echo "==> validating configuration"
-docker compose -f docker-compose.yaml run --rm --no-deps steward steward validate-config --config /etc/steward/steward.yaml
+"${COMPOSE[@]}" run --rm --no-deps steward steward validate-config --config /etc/steward/steward.yaml
 
 echo "==> migrating the database"
-docker compose -f docker-compose.yaml run --rm --no-deps steward steward db migrate --config /etc/steward/steward.yaml
+"${COMPOSE[@]}" run --rm --no-deps steward steward db migrate --config /etc/steward/steward.yaml
 
 echo "==> starting"
-docker compose -f docker-compose.yaml up -d --wait 2>/dev/null || docker compose -f docker-compose.yaml up -d
+"${COMPOSE[@]}" up -d --wait 2>/dev/null || "${COMPOSE[@]}" up -d
 
 echo "==> verifying (this starts the egress proxy and runs the Pi smoke inside the sandboxed worker)"
-docker compose -f docker-compose.yaml exec steward steward doctor --config /etc/steward/steward.yaml
+"${COMPOSE[@]}" exec steward steward doctor --config /etc/steward/steward.yaml
 
 cat <<EOF
 

@@ -41,7 +41,17 @@ Steward は**単一のコンテナイメージ** `ghcr.io/omagents/steward` と�
 
 `ghcr.io/omagents/steward`: `:canary` は `main` を追跡し、push のたびに公開されます（まだリリースは公開されていません）。リリース（git tag `v*`）では `:<version>` と `:latest`、および chart `ghcr.io/omagents/charts/steward:<version>` が公開され、chart がビルドされるのはリリース時のみです。本番環境では `agent.image`（worker イメージ。daemon と同じアーティファクト）を digest で固定します: `ghcr.io/omagents/steward@sha256:...`。
 
-### 3. Helm でインストール
+### 3. ワンラインインストーラー（docker compose）
+
+[`deploy/install.sh`](https://github.com/omagents/steward/blob/main/deploy/install.sh) は、デフォルトで `observe` モードの Steward を起動します。このモードはプロバイダーから読み取るだけで、リポジトリに書き込むことはありません。`steward.yaml` と `docker-compose.yaml` をレンダリングし、secret を表示せずに `0600` モードで `.env` を書き込み、設定を検証してイメージを pull し、`steward db migrate` を実行し、`up -d` で daemon を起動し、`steward doctor` を実行します。再実行も安全です。
+
+```bash
+STEWARD_REPO_URL=... STEWARD_REPO_TOKEN=... STEWARD_MODEL_API_KEY=... curl -fsSL https://raw.githubusercontent.com/omagents/steward/main/deploy/install.sh | bash
+```
+
+必須: `STEWARD_REPO_URL`（1 つ以上のリポジトリ URL、スペース区切り）、`STEWARD_REPO_TOKEN`、`STEWARD_MODEL_API_KEY`。対話入力はありません。デフォルト: `STEWARD_MODE=observe`、`STEWARD_PROVIDER=github`、`STEWARD_IMAGE=ghcr.io/omagents/steward:canary`、`STEWARD_INSTALL_DIR=./steward`。書き込みを許可するには、必須変数に加えて `STEWARD_MODE=draft-pr STEWARD_REQUIRED_CHECKS=<check names>`（パスする必要があるプラットフォーム CI のチェック名）を指定して再実行し、pilot go/no-go チェックリスト（`docs/runbooks/pilot-openstor.md`）を完了してください。以下の Helm と docker compose の手順は手動の代替手段です。
+
+### 4. Helm でインストール
 
 ```bash
 helm upgrade --install steward oci://ghcr.io/omagents/charts/steward --version <v> -f values.yaml
@@ -75,7 +85,7 @@ persistence:
 
 `config` はそのまま ConfigMap としてレンダリングされ、`/etc/steward/steward.yaml` にマウントされます。`secrets`（または `existingSecret`）はコンテナ環境変数として注入され、`config` 内の `env:NAME` 参照がそれを解決します。chart は起動のたびに initContainer で `steward db migrate` を実行し、レプリカを 1 つだけ（`Recreate`）デプロイして、PVC を `/var/lib/steward` にマウントします。
 
-### 4. docker compose でインストール
+### 5. docker compose でインストール
 
 ```bash
 cp deploy/compose/docker-compose.yaml .     # 本番環境ではイメージの digest を固定してください
@@ -87,7 +97,7 @@ docker compose exec steward steward doctor --config /etc/steward/steward.yaml
 
 compose ファイルは `./steward.yaml` を `/etc/steward/steward.yaml` に読み取り専用でマウントし、`.env` からシークレットを読み込み（`env:NAME` 参照用）、コンテナを `privileged: true` で実行し、状態を `steward-data` ボリュームの `/var/lib/steward` に保存します。compose には initContainer がないため、`doctor` の前に `steward db migrate` を一度実行してください（実行中の daemon が一時的に書き込みロックを保持している場合は再試行します）。
 
-### 5. アップグレードとロールバック
+### 6. アップグレードとロールバック
 
 - **Helm:** chart の `--version`（と `image.tag`）を上げて `helm upgrade --install` を再実行します。ロールバックは `helm history steward` と `helm rollback steward <revision>` で行います。`db-migrate` initContainer は起動のたびに実行されます。
 - **docker compose:** `image:` を新しい digest 固定のリリースに変更して `docker compose up -d` を実行します。ロールバックは前のイメージ digest に戻してもう一度 `docker compose up -d` を実行します。アップグレード後には `steward db migrate` を実行してください。

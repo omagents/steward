@@ -41,7 +41,17 @@ Steward 以**单一容器镜像** `ghcr.io/omagents/steward` 交付，同时承�
 
 `ghcr.io/omagents/steward`：`:canary` 跟踪 `main`，每次推送都会发布（目前尚未发布任何版本）；发布（git tag `v*`）会发布 `:<version>` 和 `:latest`，以及 chart `ghcr.io/omagents/charts/steward:<version>`，chart 仅在发布时构建。生产环境请把 `agent.image`（worker 镜像，与 daemon 是同一制品）按 digest 固定：`ghcr.io/omagents/steward@sha256:...`。
 
-### 3. 使用 Helm 安装
+### 3. 一行安装器（docker compose）
+
+[`deploy/install.sh`](https://github.com/omagents/steward/blob/main/deploy/install.sh) 默认以 `observe` 模式启动 Steward，该模式只从 provider 读取，绝不写入仓库。它会渲染 `steward.yaml` 和 `docker-compose.yaml`，以 `0600` 权限写入 `.env` 且不回显 secret，校验配置，拉取镜像，运行 `steward db migrate`，用 `up -d` 启动 daemon，运行 `steward doctor`，并且可以安全地重复执行。
+
+```bash
+STEWARD_REPO_URL=... STEWARD_REPO_TOKEN=... STEWARD_MODEL_API_KEY=... curl -fsSL https://raw.githubusercontent.com/omagents/steward/main/deploy/install.sh | bash
+```
+
+必填：`STEWARD_REPO_URL`（一个或多个仓库 URL，以空格分隔）、`STEWARD_REPO_TOKEN`、`STEWARD_MODEL_API_KEY`；不会有任何交互提示。默认值：`STEWARD_MODE=observe`、`STEWARD_PROVIDER=github`、`STEWARD_IMAGE=ghcr.io/omagents/steward:canary`、`STEWARD_INSTALL_DIR=./steward`。要允许写入，请在必填变量之外再加上 `STEWARD_MODE=draft-pr STEWARD_REQUIRED_CHECKS=<check names>`（必须通过的平台上 CI 检查名）重新运行，并通过 pilot go/no-go 清单（`docs/runbooks/pilot-openstor.md`）。下方的 Helm 与 docker compose 步骤是手动替代方案。
+
+### 4. 使用 Helm 安装
 
 ```bash
 helm upgrade --install steward oci://ghcr.io/omagents/charts/steward --version <v> -f values.yaml
@@ -75,7 +85,7 @@ persistence:
 
 `config` 会原样渲染为 ConfigMap 并挂载到 `/etc/steward/steward.yaml`；`secrets`（或 `existingSecret`）会注入为容器环境变量，供 `config` 中的 `env:NAME` 引用解析。chart 每次启动都会在 initContainer 中运行 `steward db migrate`，只部署一个副本（`Recreate`），并把 PVC 挂载到 `/var/lib/steward`。
 
-### 4. 使用 docker compose 安装
+### 5. 使用 docker compose 安装
 
 ```bash
 cp deploy/compose/docker-compose.yaml .     # 生产环境请固定镜像 digest
@@ -87,7 +97,7 @@ docker compose exec steward steward doctor --config /etc/steward/steward.yaml
 
 compose 文件把 `./steward.yaml` 只读挂载到 `/etc/steward/steward.yaml`，从 `.env` 读取 secret（供 `env:NAME` 引用），以 `privileged: true` 运行容器，并把状态保存在 `steward-data` 卷的 `/var/lib/steward`。compose 没有 initContainer，因此请在 `doctor` 之前自行运行一次 `steward db migrate`（如果运行中的 daemon 恰好持有写锁，请重试）。
 
-### 5. 升级与回滚
+### 6. 升级与回滚
 
 - **Helm：** 提升 chart 的 `--version`（以及 `image.tag`）后重新执行 `helm upgrade --install`；回滚使用 `helm history steward` 和 `helm rollback steward <revision>`。`db-migrate` initContainer 每次启动都会运行。
 - **docker compose：** 把 `image:` 改为新的按 digest 固定的 release 版本并执行 `docker compose up -d`；回滚时恢复上一个镜像 digest 并再次执行 `docker compose up -d`。升级后请运行 `steward db migrate`。
