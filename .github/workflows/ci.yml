@@ -205,7 +205,7 @@ jobs:
   e2e-gitea:
     name: e2e gitea
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     services:
       gitea:
         image: docker.io/gitea/gitea:1.22.6
@@ -229,6 +229,23 @@ jobs:
           STEWARD_RUN_PROVIDER_E2E: "1"
           PYTHONPATH: src
         run: python -m pytest tests/e2e/test_live_providers.py -q -k gitea
+      - name: One-line installer against the disposable Gitea (docker compose, observe mode)
+        timeout-minutes: 15
+        env:
+          STEWARD_PROVIDER: gitea
+          STEWARD_MODE: observe
+        run: |
+          # The installer renders the config from environment variables only.
+          export STEWARD_PROVIDER_URL="$STEWARD_E2E_GITEA_URL"
+          export STEWARD_REPO_URL="$STEWARD_E2E_GITEA_URL/$STEWARD_E2E_GITEA_REPO"
+          export STEWARD_REPO_TOKEN="$STEWARD_E2E_GITEA_TOKEN"
+          export STEWARD_MODEL_API_KEY="install-e2e-placeholder"
+          export STEWARD_INSTALL_DIR="$RUNNER_TEMP/steward-install"
+          bash deploy/install.sh
+          docker compose -f "$RUNNER_TEMP/steward-install/docker-compose.yaml" exec steward steward scan --config /etc/steward/steward.yaml | head -c 400
+          echo
+          test "$(cat "$RUNNER_TEMP/steward-install/.env" | wc -l)" = 2
+          stat -c '%a' "$RUNNER_TEMP/steward-install/.env" | grep -qx 600
 
   # Disposable GitLab CE 17.5.2 with a real shell runner (docker compose).
   # Heavy (~3 GB image, several minutes to boot), so it runs on push to main,
