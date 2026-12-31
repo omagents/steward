@@ -39,7 +39,7 @@ Steward は**単一のコンテナイメージ** `ghcr.io/omagents/steward` と�
 
 ### 2. イメージ
 
-`ghcr.io/omagents/steward`: `:canary` は `main` を追跡し、push のたびに公開されます（まだリリースは公開されていません）。リリース（git tag `v*`）では `:<version>` と `:latest`、および chart `ghcr.io/omagents/charts/steward:<version>` が公開され、chart がビルドされるのはリリース時のみです。本番環境では `agent.image`（worker イメージ。daemon と同じアーティファクト）を digest で固定します: `ghcr.io/omagents/steward@sha256:...`。
+`ghcr.io/omagents/steward`: `:canary` は `main` を追跡し、push のたびに公開されます（最初のリリース `v0.1.0` を公開済み）。リリース（git tag `v*`）では `:<version>` と `:latest`、および chart `ghcr.io/omagents/charts/steward:<version>` が公開され、chart がビルドされるのはリリース時のみです。本番環境では `agent.image`（worker イメージ。daemon と同じアーティファクト）を digest で固定します: `ghcr.io/omagents/steward@sha256:...`。
 
 ### 3. ワンラインインストーラー（docker compose）
 
@@ -192,9 +192,36 @@ Steward は、Dependabot や Renovate などの bot アカウントが作成し�
 
 安全性: 判定は助言であり、変更リクエストを approve したり merge したりすることはありません。Steward は lockfile を作成せず、lockfile は変更リクエストに含まれて届きます。bot リストは `allowed_authors` とは別物です。`allowed_authors` は任意の diff の通常レビューを許可するものであり、bot アカウントを `allowed_authors` に追加しないでください。依存関係レビューは label を追加も削除もせず、fork および bot 以外の作者による変更リクエストがこのパスでレビューされることはありません。
 
+### ステータスレポートの出力先
+
+Steward は専用のステータスリポジトリで、運用者向けのステータス issue を最新に保つことができます。レポートは一方向の出力です。Steward は概要 issue を 1 つ書き換え、人手が必要な項目ごとに追跡 issue を 1 つ作成します。コメントやコマンドを読み返すことはありません。
+
+```yaml
+status_reports:
+  drycc-status:
+    provider: github                # provider name, as in repos[]
+    repo: https://github.com/drycc/steward-status
+    issue_title: Steward status     # default
+    min_interval_seconds: 300       # minimum seconds between overview rewrites
+
+repos:
+  - url: https://github.com/drycc/steward-status
+    provider: github
+    mode: draft-pr                  # status repository; not scanned, runs no workers
+  - url: https://github.com/drycc/builder
+    provider: github
+    mode: observe
+    status_report: drycc-status     # report this repository under this alias
+```
+
+- `status_reports` の別名は provider の**名前**で指定します（provider タイプで指定する `dependency_bots` とは異なります）。すべての別名は少なくとも 1 つのリポジトリから参照される必要があり、参照されない別名は読み込み時に拒否されます。
+- ステータスリポジトリは許可リストにある `draft-pr` リポジトリである必要があります。worker の安全性要件（`required_checks`、`agent.sandbox: podman`）は適用されず、保守設定（`review`、`janitor`、`security.ecosystem`、`dependency_review`）を持ってはいけません。
+- 閲覧者ポリシー：ステータスリポジトリの閲覧範囲は、そこへ報告するどのリポジトリよりも厳しいか同等でなければなりません。レポートにはリポジトリ名、ticket の種類と状態、リンク、無害化されたタイトルと理由が含まれ、秘密情報は含まれません。
+- 動作：概要の書き換えは報告対象の状態が変化した場合のみで、`min_interval_seconds` ごとに最大 1 回です。追跡 issue のタイトルは `[needs human] ...` で、項目が人手を必要としなくなると閉じられ、人が閉じた後は再び開かれません。`steward status [--alias <name>] [--json]` はレポートを読み取り専用で表示し、`steward doctor` は各別名と概要 issue の状態を一覧します。
+
 ## ステータス
 
-MVP ランタイムは本リポジトリに実装されており、push のたびに CI で検証されています。Python 3.12 と 3.13 で PostgreSQL を使ったユニット/契約テスト、配布イメージを使った実際の rootless-podman サンドボックステスト、使い捨ての Gitea 1.22.6 と GitLab CE 17.5.2 に対する実際のプロバイダー E2E、kind ベースの Helm chart E2E です。デプロイは Helm chart または docker compose の**み**でサポートされます（systemd unit はありません。`pip install` は開発者ワークフローです）。本番の `draft-pr` 書き込みには、敵対的受入テストスイートとパイロット go/no-go チェックリスト（`docs/runbooks/pilot-openstor.md`）の通過が引き続き必要です。まだリリースは公開されておらず、`:canary` は `main` を追跡します。
+MVP ランタイムは本リポジトリに実装されており、push のたびに CI で検証されています。Python 3.12 と 3.13 で PostgreSQL を使ったユニット/契約テスト、配布イメージを使った実際の rootless-podman サンドボックステスト、使い捨ての Gitea 1.22.6 と GitLab CE 17.5.2 に対する実際のプロバイダー E2E、kind ベースの Helm chart E2E です。デプロイは Helm chart または docker compose の**み**でサポートされます（systemd unit はありません。`pip install` は開発者ワークフローです）。本番の `draft-pr` 書き込みには、敵対的受入テストスイートとパイロット go/no-go チェックリスト（`docs/runbooks/pilot-openstor.md`）の通過が引き続き必要です。最初のリリース `v0.1.0` が公開済みです。`:latest` が最新リリースで、`:canary` は `main` を追跡します。
 
 ## ライセンス
 

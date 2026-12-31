@@ -39,7 +39,7 @@ Steward is distributed as **one container image**, `ghcr.io/omagents/steward`, t
 
 ### 2. Image
 
-`ghcr.io/omagents/steward`: `:canary` tracks `main` and is published on every push (no release has been published yet); a release (git tag `v*`) publishes `:<version>` and `:latest` together with the chart `ghcr.io/omagents/charts/steward:<version>`, and the chart is built only on release. In production, pin `agent.image` — the worker image, the same artifact as the daemon — by digest: `ghcr.io/omagents/steward@sha256:...`.
+`ghcr.io/omagents/steward`: `:canary` tracks `main` and is published on every push (first release `v0.1.0` published); a release (git tag `v*`) publishes `:<version>` and `:latest` together with the chart `ghcr.io/omagents/charts/steward:<version>`, and the chart is built only on release. In production, pin `agent.image` — the worker image, the same artifact as the daemon — by digest: `ghcr.io/omagents/steward@sha256:...`.
 
 ### 3. One-line installer (docker compose)
 
@@ -192,9 +192,36 @@ Configuration keys:
 
 Safety: the verdict is advisory and never approves or merges a change request. Steward never authors lockfiles; they arrive inside the change request. The bot list is separate from `allowed_authors`, which authorizes ordinary review of arbitrary diffs — do not add bot accounts to `allowed_authors`. Dependency review never adds or removes labels, and forks and non-bot authors are never reviewed by this path.
 
+### Status report sink
+
+Steward can keep an operator-facing status issue up to date in a dedicated status repository. Reporting is outbound only: Steward rewrites one overview issue and opens one tracking issue per item that needs a human, and never reads comments or commands back.
+
+```yaml
+status_reports:
+  drycc-status:
+    provider: github                # provider name, as in repos[]
+    repo: https://github.com/drycc/steward-status
+    issue_title: Steward status     # default
+    min_interval_seconds: 300       # minimum seconds between overview rewrites
+
+repos:
+  - url: https://github.com/drycc/steward-status
+    provider: github
+    mode: draft-pr                  # status repository; not scanned, runs no workers
+  - url: https://github.com/drycc/builder
+    provider: github
+    mode: observe
+    status_report: drycc-status     # report this repository under this alias
+```
+
+- `status_reports` aliases are keyed by provider **name** (unlike `dependency_bots`, which is keyed by provider type). Every alias must be referenced by at least one repository; an alias no repository references is rejected at load time.
+- The status repository must be an allowlisted `draft-pr` repository. It is exempt from the worker-safety requirements (`required_checks`, `agent.sandbox: podman`) and must not carry maintenance settings (`review`, `janitor`, `security.ecosystem`, `dependency_review`).
+- Audience policy: the status repository's readership must be at least as restricted as every repository reported into it. Reports contain repository names, ticket kinds and statuses, links, and sanitized titles and reasons — never secrets.
+- Behaviour: overview rewrites happen only when reportable state changed and at most once per `min_interval_seconds`. A tracking issue is titled `[needs human] ...`, closes when the item no longer needs a human, and is not reopened after a human closes it. `steward status [--alias <name>] [--json]` renders the report read-only; `steward doctor` lists each alias with its overview issue state.
+
 ## Status
 
-The MVP runtime is implemented in this repository and verified by CI on every push: unit/contract tests on Python 3.12 and 3.13 with PostgreSQL, a real rootless-podman sandbox test with the delivery image, live-provider E2E against disposable Gitea 1.22.6 and GitLab CE 17.5.2, and a kind-based Helm chart E2E. Deployment is supported **only** through the Helm chart or docker compose (no systemd unit; `pip install` is a developer workflow). Production `draft-pr` writes still require the adversarial acceptance suite and the pilot go/no-go checklist (`docs/runbooks/pilot-openstor.md`). No release has been published yet; `:canary` tracks `main`.
+The MVP runtime is implemented in this repository and verified by CI on every push: unit/contract tests on Python 3.12 and 3.13 with PostgreSQL, a real rootless-podman sandbox test with the delivery image, live-provider E2E against disposable Gitea 1.22.6 and GitLab CE 17.5.2, and a kind-based Helm chart E2E. Deployment is supported **only** through the Helm chart or docker compose (no systemd unit; `pip install` is a developer workflow). Production `draft-pr` writes still require the adversarial acceptance suite and the pilot go/no-go checklist (`docs/runbooks/pilot-openstor.md`). Release `v0.1.0` is the first published release; `:latest` is the newest release and `:canary` tracks `main`.
 
 ## License
 

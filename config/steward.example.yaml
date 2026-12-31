@@ -84,6 +84,22 @@ dependency_bots:
     gitea: [renovate]
     gitlab: [renovate-bot]
 
+# Outbound status report sinks (spec 2026-12-31). Disabled when absent or empty.
+# Each alias keeps one overview issue up to date in a dedicated status repository
+# and opens one tracking issue per item that needs a human; Steward never reads
+# comments back. Aliases are keyed by provider NAME (not type, unlike
+# dependency_bots). The status repository must also be listed under repos[] in
+# draft-pr mode; it is never scanned, runs no workers, and must not carry
+# maintenance settings (review, janitor, security.ecosystem, dependency_review).
+# Audience policy: the status repository's readership must be at least as
+# restricted as every repository reported into it.
+# status_reports:
+#   drycc-status:
+#     provider: github                # provider name from providers[]
+#     repo: https://github.com/drycc/steward-status
+#     issue_title: Steward status     # default
+#     min_interval_seconds: 300       # minimum seconds between overview rewrites
+
 repos:
   - url: https://github.com/openstor/openstor
     provider: github
@@ -133,3 +149,5 @@ repos:
     max_changed_lines: 300
     max_log_lines: 300
     max_prompt_bytes: 32000
+    # Report this repository into a status_reports alias above (optional).
+    # status_report: drycc-status

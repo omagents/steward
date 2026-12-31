@@ -24,7 +24,7 @@ Steward covers:
 
 The MVP implementation (Tasks 1–14) now exists in this repository: config/models/state, provider adapters, HTTP/egress proxy, SQLite/PostgreSQL store, prompts/memory, scanner/reconciler, sandbox/Pi RPC workspace, trusted Publisher, maintenance/retro, orchestrator/CLI, and test suite (including the adversarial suite and gated real Podman integration test). Task 20 adds the single delivery image `ghcr.io/omagents/steward` (daemon + worker roles), the Helm chart `charts/steward`, `deploy/compose/docker-compose.yaml`, and the release workflow; the systemd unit is retired. `pip install -e .` is a developer workflow only, never a deployment path, and the chart is built only on release (ordinary pushes to `main` publish only the `:canary` image).
 
-Production `draft-pr` writes still require the adversarial acceptance suite and the pilot go/no-go checklist in `docs/runbooks/pilot-openstor.md`. Keep the website and README status accurate.
+Beyond the MVP, dependency-update compatibility review (`docs/specs/2026-12-28-dependency-review-design.md`) and status reports (`docs/specs/2026-12-31-status-report-design.md`, Phases 0–2) are implemented. Production `draft-pr` writes still require the adversarial acceptance suite and the pilot go/no-go checklist in `docs/runbooks/pilot-openstor.md`. Keep the website and README status accurate.
 
 ## Documentation Ownership
 

@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-31
 **Revision:** 7 (revised after six review rounds; see Appendices B–G)
-**Status:** Approved — Phase 0 implemented (2026-12-31); Phases 1–2 pending
+**Status:** Approved — Phases 0–2 implemented (2026-12-31); see Appendix H for implementation notes
 **Depends on:** `docs/specs/2026-12-27-steward-design.md` (Revision 33), `docs/specs/2026-12-28-dependency-review-design.md` (Revision 1)
 
 ## 1. Purpose
@@ -377,3 +377,15 @@ A fresh-model review found classes of issues the earlier rounds had not covered:
 | populating `is_pull_request` in listings could regress issue scanners | listings stay issue-only; the flag is populated by `get_issue`; a `state` parameter serves recovery |
 | scan health and change detection ignored some diagnostics and error changes | error digest in the fingerprint; `last_ok_at` defined |
 | no aggregate body budget | per-section caps and trimming order; per-alias isolation |
+
+## Appendix H — Implementation notes (Phases 1–2)
+
+- Store method names: `claim_status_report(alias, status_repo_key, provider, fingerprint, snapshot, now=None)` (adds `provider` and the rendered snapshot; `now` is the claim timestamp used as the validation/write clock) and `claim_status_track(ticket_work_key, alias, status_repo_key, provider, token, operation, title="", body="", close_reason="")`; completion is split into `complete_status_report` and `complete_status_track` instead of one generic `complete_status_ticket`. A public `insert_ticket` helper exists for tests.
+- Status tickets carry `payload.claimed_at` (epoch seconds at claim). Publication validates and records `last_written_at` from that clock so a claim and its write share one time base; `min_interval_seconds` is checked with the same clock at claim time and again in `validate_write`.
+- Status ticket currency uses the store's reset watermark keyed by the ticket's own work key: `ticket.reset_generation == current_reset_generation(repo_key, kind, ticket.work_key)`.
+- Marker formats: overview `<!-- steward:status-report alias=<alias> seq=<n> fp=<16-hex digest> -->` (the fingerprint digest is part of the marker so recovery can compare it); tracking `<!-- steward:status-track ticket=<token> alias=<alias> seq=<n> -->`.
+- Outbound assembly: overview and tracking bodies are finalized by `Publisher._sanitize_text(..., expected_marker=<marker>)` (`prepare_outbound_text` with marker stripping, command neutralization, secret detection and the single-marker assertion), and titles with `is_title=True`. The tracking title is `[needs human] <repo_key> <kind> <number or work key>: <reason>` truncated to 200 characters; the body is the sanitized reason followed by the provider link when one exists.
+- Overview discovery and tracking recovery list issues with `state="all"` (open and closed) so a human-closed issue is never duplicated. Discovery or listing failures fail closed to `needs_human`.
+- Close reasons are decided at claim time: `resolved` when the repository still references the alias, `reference removed` when it no longer does; a 404-marked row is `closed` with `close_reason = deleted`. Adapters raise `ProviderError` without a typed status code, so the 404 check accepts `exc.status_code == 404` or `404`/`not found` in the error text.
+- `validate_write(operation="status-track")` performs the ownership/marker check with `get_issue` whenever an issue number is already known (open with `payload.issue_number`, or close with the row's number); the first open performs no remote read.
+- `steward doctor` prints `status report <alias>: overview issue #<n>, last written <ts>` or `no overview issue yet (informational)`, and warns `ticket <work key> (<status>) is orphaned on status repository` for non-status tickets left on a status repository.

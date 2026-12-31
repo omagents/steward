@@ -39,7 +39,7 @@ Steward 以**单一容器镜像** `ghcr.io/omagents/steward` 交付，同时承�
 
 ### 2. 镜像
 
-`ghcr.io/omagents/steward`：`:canary` 跟踪 `main`，每次推送都会发布（目前尚未发布任何版本）；发布（git tag `v*`）会发布 `:<version>` 和 `:latest`，以及 chart `ghcr.io/omagents/charts/steward:<version>`，chart 仅在发布时构建。生产环境请把 `agent.image`（worker 镜像，与 daemon 是同一制品）按 digest 固定：`ghcr.io/omagents/steward@sha256:...`。
+`ghcr.io/omagents/steward`：`:canary` 跟踪 `main`，每次推送都会发布（首个版本 `v0.1.0` 已发布）；发布（git tag `v*`）会发布 `:<version>` 和 `:latest`，以及 chart `ghcr.io/omagents/charts/steward:<version>`，chart 仅在发布时构建。生产环境请把 `agent.image`（worker 镜像，与 daemon 是同一制品）按 digest 固定：`ghcr.io/omagents/steward@sha256:...`。
 
 ### 3. 一行安装器（docker compose）
 
@@ -192,9 +192,36 @@ Steward 可以评审由 Dependabot、Renovate 等 bot 账号发起的依赖升�
 
 安全说明：该结论仅为建议，永远不会 approve 或合并变更请求。Steward 从不编写 lockfile；lockfile 随变更请求一起提供。bot 列表独立于 `allowed_authors`——后者授权对任意 diff 的常规评审——请勿将 bot 账号加入 `allowed_authors`。依赖评审从不添加或移除 label；fork 以及非 bot 作者的变更请求永远不会走这条评审路径。
 
+### 状态报告接收端
+
+Steward 可以在专门的仓库中维护一个面向运维的状态 issue。报告是单向输出的：Steward 重写一个概览 issue，并为每个需要人工处理的条目创建一个追踪 issue，从不读取评论或命令。
+
+```yaml
+status_reports:
+  drycc-status:
+    provider: github                # provider name, as in repos[]
+    repo: https://github.com/drycc/steward-status
+    issue_title: Steward status     # default
+    min_interval_seconds: 300       # minimum seconds between overview rewrites
+
+repos:
+  - url: https://github.com/drycc/steward-status
+    provider: github
+    mode: draft-pr                  # status repository; not scanned, runs no workers
+  - url: https://github.com/drycc/builder
+    provider: github
+    mode: observe
+    status_report: drycc-status     # report this repository under this alias
+```
+
+- `status_reports` 的别名按 provider **名称**指定（不同于按 provider 类型分组的 `dependency_bots`）。每个别名必须被至少一个仓库引用；没有任何仓库引用的别名在加载配置时被拒绝。
+- 状态仓库必须是白名单中的 `draft-pr` 仓库。它不受 worker 安全要求（`required_checks`、`agent.sandbox: podman`）约束，且不得带有维护类设置（`review`、`janitor`、`security.ecosystem`、`dependency_review`）。
+- 受众策略：状态仓库的可见范围必须不比任何向其报告的仓库更宽。报告包含仓库名、ticket 类型与状态、链接，以及经过净化的标题和原因——绝不含密钥。
+- 行为：仅当可报告状态发生变化时才重写概览，且每 `min_interval_seconds` 至多一次。追踪 issue 的标题为 `[needs human] ...`，当条目不再需要人工处理时关闭；被人工关闭后不会重新打开。`steward status [--alias <name>] [--json]` 以只读方式渲染报告；`steward doctor` 列出每个别名及其概览 issue 状态。
+
 ## 状态
 
-MVP 运行时已在本仓库实现，并由 CI 在每次推送时验证：Python 3.12 与 3.13 上带 PostgreSQL 的单元/契约测试、使用交付镜像的真实 rootless-podman 沙箱测试、针对一次性 Gitea 1.22.6 和 GitLab CE 17.5.2 的真实 provider E2E，以及基于 kind 的 Helm chart E2E。部署**仅**支持 Helm chart 或 docker compose（没有 systemd unit；`pip install` 只是开发者工作流）。生产环境的 `draft-pr` 写入仍需通过对抗验收测试套件与试点 go/no-go 清单（`docs/runbooks/pilot-openstor.md`）。目前尚未发布任何版本；`:canary` 跟踪 `main`。
+MVP 运行时已在本仓库实现，并由 CI 在每次推送时验证：Python 3.12 与 3.13 上带 PostgreSQL 的单元/契约测试、使用交付镜像的真实 rootless-podman 沙箱测试、针对一次性 Gitea 1.22.6 和 GitLab CE 17.5.2 的真实 provider E2E，以及基于 kind 的 Helm chart E2E。部署**仅**支持 Helm chart 或 docker compose（没有 systemd unit；`pip install` 只是开发者工作流）。生产环境的 `draft-pr` 写入仍需通过对抗验收测试套件与试点 go/no-go 清单（`docs/runbooks/pilot-openstor.md`）。`v0.1.0` 是首个已发布版本；`:latest` 为最新发布，`:canary` 跟踪 `main`。
 
 ## 许可证
 

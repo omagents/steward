@@ -1197,3 +1197,11 @@ Add `src/steward/dep_review.py`, `prompts/dep_review.md`, the `node-semver` runt
 - [ ] **Step 3: Prove option B end to end** — `kind create cluster`, `kind load image-archive`, `helm upgrade --install steward charts/steward -f tests/e2e/ci/kind-values.yaml --wait`, then `kubectl exec deploy/steward -- steward doctor --config /etc/steward/steward.yaml`.
 - [ ] **Step 4: Retire the systemd unit and document the model** — remove `templates/systemd/`; update the spec (Revision 33), this plan, `deployment.md`, `AGENTS.md`, `CHANGELOG.md`, the five READMEs, and the five website pages.
 - [ ] **Step 5: Commit** `feat(delivery): single image, Helm chart, docker compose, and release pipeline`
+
+### Task 21: Status report phases 0–2
+
+Scope: `docs/specs/2026-12-31-status-report-design.md` (see its Appendix H for implementation notes).
+
+- Phase 0 (commit `a12a912`): `status_reports` config and validation, `RepoConfig.is_status_repo`, scanner/loop/doctor exclusions, Migration 3, `ScanResult.errors_by_repo`, `ticket_is_current`, fingerprint, overview renderer, read-only `steward status`.
+- Phases 1–2: store claim/complete/retarget methods, `Publisher.finalize_status_report` / `finalize_status_track`, `validate_write` operations `status-report` and `status-track`, adapter `create_issue` / `update_issue_body` / `close_issue` / `list_open_issues(state=)` / `Issue.is_pull_request`, the status pass in `run_once` (retarget, recovery, scan-state recording, overview, tracking open/close/human-close), doctor and status observability, ticket reset guard.
+- Acceptance: `tests/test_status_report.py` (Phase 0) and `tests/test_status_report_writes.py` (Phases 1–2, including recovery, human-close, reference-removal and tracking-only cases) pass on SQLite and PostgreSQL; provider issue-write protocol tests pass for GitHub, Gitea and GitLab.

@@ -39,7 +39,7 @@ Steward는 **하나의 컨테이너 이미지** `ghcr.io/omagents/steward`로 �
 
 ### 2. 이미지
 
-`ghcr.io/omagents/steward`: `:canary`는 `main`을 추적하며 push마다 공개됩니다(아직 공개된 릴리스는 없습니다). 릴리스(git tag `v*`)에서는 `:<version>`과 `:latest`, 그리고 chart `ghcr.io/omagents/charts/steward:<version>`이 공개되며, chart는 릴리스 시에만 빌드됩니다. 프로덕션에서는 `agent.image`(worker 이미지, daemon과 동일한 아티팩트)를 digest로 고정합니다: `ghcr.io/omagents/steward@sha256:...`.
+`ghcr.io/omagents/steward`: `:canary`는 `main`을 추적하며 push마다 공개됩니다(첫 릴리스 `v0.1.0` 공개됨). 릴리스(git tag `v*`)에서는 `:<version>`과 `:latest`, 그리고 chart `ghcr.io/omagents/charts/steward:<version>`이 공개되며, chart는 릴리스 시에만 빌드됩니다. 프로덕션에서는 `agent.image`(worker 이미지, daemon과 동일한 아티팩트)를 digest로 고정합니다: `ghcr.io/omagents/steward@sha256:...`.
 
 ### 3. 원라인 설치 스크립트 (docker compose)
 
@@ -192,9 +192,36 @@ Steward는 Dependabot, Renovate 같은 bot 계정이 연 의존성 업그레이�
 
 안전성: 판정은 참고용이며 변경 요청을 approve하거나 merge하지 않습니다. Steward는 lockfile을 직접 작성하지 않으며 lockfile은 변경 요청에 포함되어 들어옵니다. bot 목록은 `allowed_authors`와 별개입니다. `allowed_authors`는 임의의 diff에 대한 일반 리뷰를 권한을 부여하므로 bot 계정을 `allowed_authors`에 추가하지 마세요. 의존성 리뷰는 label을 추가하거나 제거하지 않으며, fork와 bot이 아닌 작성자의 변경 요청은 이 경로로 리뷰되지 않습니다.
 
+### 상태 보고 출력 대상
+
+Steward는 전용 상태 리포지토리에서 운영자용 상태 이슈를 최신으로 유지할 수 있습니다. 보고는 단방향 출력입니다. Steward는 개요 이슈 하나를 다시 쓰고 사람이 필요한 항목마다 추적 이슈 하나를 생성하며, 댓글이나 명령을 다시 읽지 않습니다.
+
+```yaml
+status_reports:
+  drycc-status:
+    provider: github                # provider name, as in repos[]
+    repo: https://github.com/drycc/steward-status
+    issue_title: Steward status     # default
+    min_interval_seconds: 300       # minimum seconds between overview rewrites
+
+repos:
+  - url: https://github.com/drycc/steward-status
+    provider: github
+    mode: draft-pr                  # status repository; not scanned, runs no workers
+  - url: https://github.com/drycc/builder
+    provider: github
+    mode: observe
+    status_report: drycc-status     # report this repository under this alias
+```
+
+- `status_reports` 별칭은 provider **이름**으로 지정합니다(provider 유형으로 지정하는 `dependency_bots`와 다릅니다). 모든 별칭은 최소 하나의 리포지토리에서 참조되어야 하며, 참조되지 않는 별칭은 로드 시 거부됩니다.
+- 상태 리포지토리는 허용 목록에 있는 `draft-pr` 리포지토리여야 합니다. worker 안전 요구사항(`required_checks`, `agent.sandbox: podman`)은 적용되지 않으며 유지보수 설정(`review`, `janitor`, `security.ecosystem`, `dependency_review`)을 가질 수 없습니다.
+- 열람 정책: 상태 리포지토리의 열람 범위는 보고되는 모든 리포지토리보다 좁거나 같아야 합니다. 보고서에는 리포지토리 이름, ticket 종류와 상태, 링크, 정제된 제목과 사유가 포함되며 비밀 정보는 없습니다.
+- 동작: 개요 다시 쓰기는 보고할 상태가 바뀐 경우에만 일어나며 `min_interval_seconds`마다 최대 한 번입니다. 추적 이슈 제목은 `[needs human] ...`이며 항목이 더 이상 사람의 처리를 필요로 하지 않으면 닫히고, 사람이 닫은 뒤에는 다시 열리지 않습니다. `steward status [--alias <name>] [--json]`은 보고서를 읽기 전용으로 렌더링하고, `steward doctor`는 각 별칭과 개요 이슈 상태를 나열합니다.
+
 ## 상태
 
-MVP 런타임은 이 저장소에 구현되어 있으며 push마다 CI로 검증됩니다. Python 3.12와 3.13에서 PostgreSQL을 사용하는 단위/계약 테스트, 배포 이미지를 사용한 실제 rootless-podman 샌드박스 테스트, 일회용 Gitea 1.22.6 및 GitLab CE 17.5.2에 대한 실제 공급자 E2E, kind 기반 Helm chart E2E입니다. 배포는 Helm chart 또는 docker compose의**만** 지원됩니다(systemd unit은 없으며 `pip install`은 개발자 워크플로입니다). 프로덕션 `draft-pr` 쓰기는 여전히 적대적 수용 테스트 스위트와 파일럿 go/no-go 체크리스트(`docs/runbooks/pilot-openstor.md`)를 통과해야 합니다. 아직 공개된 릴리스는 없으며 `:canary`는 `main`을 추적합니다.
+MVP 런타임은 이 저장소에 구현되어 있으며 push마다 CI로 검증됩니다. Python 3.12와 3.13에서 PostgreSQL을 사용하는 단위/계약 테스트, 배포 이미지를 사용한 실제 rootless-podman 샌드박스 테스트, 일회용 Gitea 1.22.6 및 GitLab CE 17.5.2에 대한 실제 공급자 E2E, kind 기반 Helm chart E2E입니다. 배포는 Helm chart 또는 docker compose의**만** 지원됩니다(systemd unit은 없으며 `pip install`은 개발자 워크플로입니다). 프로덕션 `draft-pr` 쓰기는 여전히 적대적 수용 테스트 스위트와 파일럿 go/no-go 체크리스트(`docs/runbooks/pilot-openstor.md`)를 통과해야 합니다. 첫 릴리스 `v0.1.0`이 공개되었습니다. `:latest`가 최신 릴리스이며 `:canary`는 `main`을 추적합니다.
 
 ## 라이선스
 
