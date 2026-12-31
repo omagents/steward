@@ -176,6 +176,28 @@ class DependencyReviewConfig:
 
 
 @dataclass(frozen=True)
+class StatusReportConfig:
+    """One status report sink (spec 2026-12-31 §3). """
+
+    alias: str
+    provider: str
+    repo: str
+    issue_title: str = "Steward status"
+    min_interval_seconds: int = 300
+
+
+def repo_key_for(provider_name: str, url: str) -> str:
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if parsed.port and parsed.port not in {80, 443}:
+        host = f"{host}:{parsed.port}"
+    path = parsed.path.strip("/")
+    if path.endswith(".git"):
+        path = path[:-4]
+    return f"{provider_name}:{host}/{path}"
+
+
+@dataclass(frozen=True)
 class RepoConfig:
     url: str
     provider: str
@@ -205,6 +227,9 @@ class RepoConfig:
     max_prompt_bytes: int = 32000
     labels: LabelConfig = field(default_factory=LabelConfig)
     dependency_review: DependencyReviewConfig | None = None
+    status_report: str = ""
+    # Derived at load time: the repository URL is a status_reports alias sink.
+    is_status_repo: bool = False
 
     @property
     def key(self) -> str:
@@ -293,7 +318,18 @@ class Config:
     retro: RetroConfig
     repos: tuple[RepoConfig, ...]
     dependency_bots: DependencyBotsConfig | None = None
+    status_reports: tuple[StatusReportConfig, ...] = ()
     warnings: tuple[str, ...] = ()
+
+    def status_report(self, alias: str) -> StatusReportConfig | None:
+        for entry in self.status_reports:
+            if entry.alias == alias:
+                return entry
+        return None
+
+    @property
+    def status_repo_keys(self) -> frozenset[str]:
+        return frozenset(repo_key_for(entry.provider, entry.repo) for entry in self.status_reports)
 
     def provider_by_name(self, name: str) -> ProviderConfig:
         for provider in self.providers:
@@ -383,6 +419,7 @@ _REPO_FIELDS = {
     "max_prompt_bytes",
     "labels",
     "dependency_review",
+    "status_report",
 }
 _SECURITY_FIELDS = {
     "ecosystem",
@@ -401,6 +438,9 @@ _DEPENDENCY_REVIEW_FIELDS = {
     "max_manifest_bytes",
 }
 _DEPENDENCY_GROUP_FIELDS = {"name", "packages", "require_aligned", "engines"}
+_STATUS_REPORT_ALIAS_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+_STATUS_REPORT_FIELDS = {"provider", "repo", "issue_title", "min_interval_seconds"}
+_STEWARD_MARKER_RE = re.compile(r"<!--\s*steward:", re.IGNORECASE)
 _ROOT_FIELDS = {
     "version",
     "server",
@@ -411,6 +451,7 @@ _ROOT_FIELDS = {
     "retro",
     "repos",
     "dependency_bots",
+    "status_reports",
 }
 
 
@@ -804,6 +845,51 @@ def _overlap(patterns: Sequence[str], required: Sequence[str]) -> bool:
     return False
 
 
+def _parse_status_reports(raw: Any, *, providers_by_name: Mapping[str, ProviderConfig]) -> tuple[StatusReportConfig, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, Mapping):
+        raise ConfigError("status_reports must be a mapping")
+    entries: list[StatusReportConfig] = []
+    seen: set[str] = set()
+    for alias, body in raw.items():
+        if not isinstance(alias, str) or not _STATUS_REPORT_ALIAS_RE.match(alias):
+            raise ConfigError(f"status_reports alias {alias!r} must match [a-z0-9][a-z0-9-]*")
+        if alias in seen:
+            raise ConfigError(f"duplicate status_reports alias {alias!r}")
+        seen.add(alias)
+        if not isinstance(body, Mapping):
+            raise ConfigError(f"status_reports.{alias} must be a mapping")
+        _reject_unknown(body, _STATUS_REPORT_FIELDS, f"status_reports.{alias}")
+        provider_name = body.get("provider")
+        repo = body.get("repo")
+        if not isinstance(provider_name, str) or not provider_name:
+            raise ConfigError(f"status_reports.{alias} requires a provider name")
+        if provider_name not in providers_by_name:
+            raise ConfigError(f"status_reports.{alias} references unknown provider {provider_name!r}")
+        if not isinstance(repo, str) or not repo:
+            raise ConfigError(f"status_reports.{alias} requires a repo URL")
+        _validate_url(repo, label=f"status_reports.{alias}.repo")
+        title = body.get("issue_title", "Steward status")
+        if not isinstance(title, str) or not title.strip() or "\n" in title or len(title) > 200:
+            raise ConfigError(f"status_reports.{alias}.issue_title must be one non-empty line of at most 200 characters")
+        if _STEWARD_MARKER_RE.search(title):
+            raise ConfigError(f"status_reports.{alias}.issue_title must not contain a Steward marker")
+        interval = _positive_int(
+            body.get("min_interval_seconds", 300), label=f"status_reports.{alias}.min_interval_seconds"
+        )
+        entries.append(
+            StatusReportConfig(
+                alias=alias,
+                provider=provider_name,
+                repo=repo,
+                issue_title=title,
+                min_interval_seconds=interval,
+            )
+        )
+    return tuple(entries)
+
+
 def _parse_repo(
     raw: Mapping[str, Any],
     *,
@@ -812,6 +898,7 @@ def _parse_repo(
     seen_keys: set[str],
     dependency_bots: DependencyBotsConfig | None = None,
     referenced_bot_aliases: set[str] | None = None,
+    status_repo_keys: frozenset[str] = frozenset(),
 ) -> RepoConfig:
     _reject_unknown(raw, _REPO_FIELDS, "repo")
     url = raw.get("url")
@@ -846,8 +933,14 @@ def _parse_repo(
         raise ConfigError(f"repository {url} approval_gated_checks must not overlap required_checks")
     if _overlap(non_blocking, required_checks):
         raise ConfigError(f"repository {url} non_blocking_checks must not overlap required_checks")
+    is_status_repo = repo_key_for(provider_name, url) in status_repo_keys
+    status_report_ref = raw.get("status_report", "")
+    if not isinstance(status_report_ref, str):
+        raise ConfigError(f"repository {url} status_report must be an alias string")
     allow_empty = bool(raw.get("allow_empty_required_checks", False))
-    if mode == "draft-pr" and not required_checks:
+    if is_status_repo and status_report_ref:
+        raise ConfigError(f"status repository {url} must not set status_report")
+    if mode == "draft-pr" and not is_status_repo and not required_checks:
         if not allow_empty:
             raise ConfigError(
                 f"repository {url} mode draft-pr requires non-empty required_checks "
@@ -917,7 +1010,15 @@ def _parse_repo(
         ),
         labels=labels,
         dependency_review=dependency_review,
+        status_report=status_report_ref,
+        is_status_repo=is_status_repo,
     )
+    if is_status_repo:
+        if repo.review or repo.janitor or repo.security.ecosystem or repo.dependency_review is not None:
+            raise ConfigError(
+                f"status repository {url} must not carry maintenance settings "
+                "(review, janitor, security.ecosystem, dependency_review)"
+            )
     if repo.key in seen_keys:
         raise ConfigError(f"duplicate repository allowlist entry: {repo.key}")
     seen_keys.add(repo.key)
@@ -1007,6 +1108,9 @@ def load_config(
             raise ConfigError("dependency_bots must be a mapping")
         dependency_bots = _parse_dependency_bots(dependency_bots_raw)
 
+    status_reports = _parse_status_reports(raw.get("status_reports"), providers_by_name=providers_by_name)
+    status_repo_keys = frozenset(repo_key_for(e.provider, e.repo) for e in status_reports)
+
     repo_raws = raw.get("repos", [])
     if not isinstance(repo_raws, list):
         raise ConfigError("repos must be a list")
@@ -1024,6 +1128,7 @@ def load_config(
                 seen_keys=seen_keys,
                 dependency_bots=dependency_bots,
                 referenced_bot_aliases=referenced_bot_aliases,
+                status_repo_keys=status_repo_keys,
             )
         )
     repo_by_key = {repo.key: repo for repo in repos}
@@ -1031,6 +1136,72 @@ def load_config(
         unreferenced = sorted(dependency_bots.alias_names() - referenced_bot_aliases)
         if unreferenced:
             raise ConfigError(f"unreferenced dependency_bots alias(es): {', '.join(unreferenced)}")
+
+    if status_reports:
+        aliases = {e.alias for e in status_reports}
+        referenced: set[str] = set()
+        for repo in repos:
+            if not repo.status_report:
+                continue
+            if repo.status_report not in aliases:
+                raise ConfigError(
+                    f"repository {repo.url} references unknown status_reports alias {repo.status_report!r}"
+                )
+            entry = next(e for e in status_reports if e.alias == repo.status_report)
+            if repo.provider != entry.provider:
+                raise ConfigError(
+                    f"repository {repo.url} status_report {entry.alias!r} requires the same provider "
+                    f"({entry.provider!r}, not {repo.provider!r})"
+                )
+            referenced.add(entry.alias)
+        for entry in status_reports:
+            sink = repo_by_key.get(repo_key_for(entry.provider, entry.repo))
+            if sink is None:
+                raise ConfigError(
+                    f"status_reports.{entry.alias} repo {entry.repo} is not an entry in repos"
+                )
+            if not sink.is_status_repo:
+                raise ConfigError(f"status_reports.{entry.alias} repo {entry.repo} must be a status repository")
+            if sink.mode != "draft-pr":
+                raise ConfigError(
+                    f"status repository {sink.url} must be in draft-pr mode to receive reports"
+                )
+        unreferenced = sorted(aliases - referenced)
+        if unreferenced:
+            raise ConfigError(f"unreferenced status_reports alias(es): {', '.join(unreferenced)}")
+        uncovered = sorted(
+            repo.url for repo in repos if not repo.is_status_repo and not repo.status_report
+        )
+        if uncovered:
+            warnings.append("repositories not covered by any status report: " + ", ".join(uncovered))
+        # Physical identity: same provider type + host + path under two provider names,
+        # when any entry is a status repository.
+        def _physical(repo: RepoConfig) -> tuple[str, str]:
+            provider_cfg = providers_by_name[repo.provider]
+            parsed = urlparse(repo.url)
+            path = parsed.path.strip("/").casefold()
+            if path.endswith(".git"):
+                path = path[:-4]
+            return provider_cfg.type, (parsed.hostname or "").casefold() + "/" + path
+
+        sink_identities = {
+            _physical(repo_by_key[repo_key_for(entry.provider, entry.repo)])
+            for entry in status_reports
+            if repo_key_for(entry.provider, entry.repo) in repo_by_key
+        }
+        for repo in repos:
+            if repo.is_status_repo:
+                continue
+            if _physical(repo) in sink_identities:
+                raise ConfigError(
+                    "same physical repository appears as a status repository and a scanned target "
+                    f"under provider {repo.provider!r}"
+                )
+                raise ConfigError(
+                    "same physical repository appears under provider names "
+                    + ", ".join(sorted(names))
+                    + " and one of them is a status repository"
+                )
 
     retro_raw = raw.get("retro", {})
     if not isinstance(retro_raw, Mapping):
@@ -1045,13 +1216,15 @@ def load_config(
         if not retro.target_repo or retro.target_repo not in repo_by_key:
             raise ConfigError("retro.target_repo must reference a configured repository when retro is enabled")
         target = repo_by_key[retro.target_repo]
+        if target.is_status_repo:
+            raise ConfigError("retro.target_repo must not be a status repository")
         if not target.required_checks or target.allow_empty_required_checks:
             raise ConfigError("retro.target_repo requires non-empty required_checks and no empty-checks opt-out")
         if target.mode == "draft-pr" and agent.sandbox != "podman":
             raise ConfigError("retro.target_repo in draft-pr mode requires agent.sandbox: podman")
 
     for repo in repos:
-        if repo.mode == "draft-pr" and agent.sandbox != "podman":
+        if repo.mode == "draft-pr" and not repo.is_status_repo and agent.sandbox != "podman":
             raise ConfigError(f"repository {repo.url} in draft-pr mode requires agent.sandbox: podman")
     if agent.sandbox == "podman" and not agent.image:
         raise ConfigError("agent.image is required when agent.sandbox is podman")
@@ -1066,5 +1239,6 @@ def load_config(
         retro=retro,
         repos=tuple(repos),
         dependency_bots=dependency_bots,
+        status_reports=status_reports,
         warnings=tuple(warnings),
     )

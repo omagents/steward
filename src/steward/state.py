@@ -107,6 +107,12 @@ def make_work_key(
         if number is None or not head_sha:
             raise ValueError(f"{kind} work key requires number and head_sha")
         key = f"{kind}:{repo_key}:{number}:{head_sha}"
+    elif kind in {"status-report", "status-track"}:
+        # Shape: <kind>:<status_repo_key>:<target>, e.g.
+        # status-report:<repo>:<alias>:s<seq>, status-track:<repo>:<alias>:<token>:<op>:s<seq>.
+        if not target:
+            raise ValueError(f"{kind} work key requires target")
+        key = f"{kind}:{repo_key}:{target}"
     elif kind == "retro":
         if not period:
             raise ValueError("retro work key requires period")

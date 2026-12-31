@@ -85,6 +85,7 @@ class Ticket:
     lease_expires_at: str | None = None
     checkpoint: str | None = None
     notification_pending: bool = False
+    needs_human_reason: str | None = None
     payload: dict[str, Any] = field(default_factory=dict)
     id: int | None = None
     created_at: str | None = None
@@ -159,6 +160,7 @@ _TICKET_COLUMNS = (
     "lease_expires_at",
     "checkpoint",
     "notification_pending",
+    "needs_human_reason",
     "payload",
     "created_at",
     "updated_at",
@@ -400,9 +402,52 @@ _MIGRATION_2_POSTGRES = (
     "CREATE INDEX IF NOT EXISTS idx_memory_entries_scope_repo ON memory_entries(scope, repo_key, approved)",
 )
 
+# Migration 3: status report state (spec 2026-12-31 §5.1).
+_MIGRATION_3_TABLES = (
+    """
+    CREATE TABLE IF NOT EXISTS repo_scan_state (
+        repo_key TEXT PRIMARY KEY,
+        last_scan_at TEXT,
+        last_ok_at TEXT,
+        last_error TEXT
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS status_report_state (
+        alias TEXT PRIMARY KEY,
+        status_repo_key TEXT NOT NULL,
+        overview_issue_number INTEGER,
+        last_written_fingerprint TEXT,
+        last_written_at TEXT,
+        last_human_close_check_at TEXT,
+        write_sequence INTEGER NOT NULL DEFAULT 0,
+        retired_issues TEXT NOT NULL DEFAULT '[]'
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS status_track_state (
+        ticket_work_key TEXT NOT NULL,
+        alias TEXT NOT NULL,
+        status_repo_key TEXT NOT NULL,
+        token TEXT NOT NULL,
+        sequence INTEGER NOT NULL DEFAULT 0,
+        issue_number INTEGER,
+        state TEXT,
+        close_reason TEXT,
+        opened_at TEXT,
+        closed_at TEXT,
+        PRIMARY KEY (ticket_work_key, alias)
+    )
+    """,
+    "ALTER TABLE tickets ADD COLUMN needs_human_reason TEXT",
+)
+_MIGRATION_3_SQLITE = _MIGRATION_3_TABLES
+_MIGRATION_3_POSTGRES = _MIGRATION_3_TABLES
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, "core_state", _MIGRATION_1_SQLITE, _MIGRATION_1_POSTGRES),
     Migration(2, "memory", _MIGRATION_2_SQLITE, _MIGRATION_2_POSTGRES),
+    Migration(3, "status_report", _MIGRATION_3_SQLITE, _MIGRATION_3_POSTGRES),
 )
 CURRENT_SCHEMA_VERSION = max(migration.version for migration in MIGRATIONS)
 
@@ -562,6 +607,7 @@ class Store:
             lease_expires_at=data.get("lease_expires_at"),
             checkpoint=data.get("checkpoint"),
             notification_pending=bool(data.get("notification_pending")),
+            needs_human_reason=data.get("needs_human_reason"),
             payload=payload,
             created_at=data.get("created_at"),
             updated_at=data.get("updated_at"),
@@ -606,6 +652,7 @@ class Store:
             "lease_expires_at": ticket.lease_expires_at,
             "checkpoint": ticket.checkpoint,
             "notification_pending": self._b(ticket.notification_pending),
+            "needs_human_reason": ticket.needs_human_reason,
             "payload": json.dumps(ticket.payload or {}, sort_keys=True),
             "created_at": ticket.created_at,
             "updated_at": ticket.updated_at,
@@ -1177,6 +1224,39 @@ class Store:
         return recovered
 
     # ----------------------------------------------------------------------- runs
+    def get_repo_scan_state(self, repo_key: str) -> dict[str, Any] | None:
+        self._require_ready()
+        with self._read() as conn:
+            row = conn.execute(
+                text(
+                    "SELECT repo_key, last_scan_at, last_ok_at, last_error FROM repo_scan_state "
+                    "WHERE repo_key = :repo_key"
+                ),
+                {"repo_key": repo_key},
+            ).mappings().first()
+        return dict(row) if row else None
+
+    def set_repo_scan_state(
+        self, repo_key: str, *, last_scan_at: str, last_ok_at: str | None, last_error: str | None
+    ) -> None:
+        """Written only by the writer-locked status pass (spec §5.1)."""
+        self._require_ready()
+        with self.write_tx() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO repo_scan_state (repo_key, last_scan_at, last_ok_at, last_error) "
+                    "VALUES (:repo_key, :last_scan_at, :last_ok_at, :last_error) "
+                    "ON CONFLICT (repo_key) DO UPDATE SET last_scan_at = :last_scan_at, "
+                    "last_ok_at = :last_ok_at, last_error = :last_error"
+                ),
+                {
+                    "repo_key": repo_key,
+                    "last_scan_at": last_scan_at,
+                    "last_ok_at": last_ok_at,
+                    "last_error": last_error,
+                },
+            )
+
     def add_run(self, work_key: str, *, kind: str = "", detail: str | None = None) -> int:
         self._require_ready()
         with self.write_tx() as conn:

@@ -261,7 +261,7 @@ class StewardDaemon:
     def _ensure_proxy(self) -> Any:
         if self.proxy is None:
             if self.config.agent.sandbox != "podman" and not any(
-                repo.mode == "draft-pr" for repo in self.config.repos
+                repo.mode == "draft-pr" and not repo.is_status_repo for repo in self.config.repos
             ):
                 return None
             self.proxy = ModelProxy(
@@ -829,7 +829,7 @@ class StewardDaemon:
             return []
         errors: list[str] = []
         for repo in self.config.repos:
-            if repo.mode != "draft-pr":
+            if repo.is_status_repo or repo.mode != "draft-pr":
                 continue
             try:
                 provider = self._provider(repo)
@@ -1335,7 +1335,7 @@ class StewardDaemon:
             return
         now_ts = time.time()
         for repo in self.config.repos:
-            if repo.mode != "draft-pr":
+            if repo.is_status_repo or repo.mode != "draft-pr":
                 continue
             if kinds is None or "security" in kinds:
                 state = self.store.get_discovery_state(repo.key, "security") or {}

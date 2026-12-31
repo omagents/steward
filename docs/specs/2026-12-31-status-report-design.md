@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-31
 **Revision:** 7 (revised after six review rounds; see Appendices B–G)
-**Status:** Proposed — awaiting owner approval
+**Status:** Approved — Phase 0 implemented (2026-12-31); Phases 1–2 pending
 **Depends on:** `docs/specs/2026-12-27-steward-design.md` (Revision 33), `docs/specs/2026-12-28-dependency-review-design.md` (Revision 1)
 
 ## 1. Purpose

@@ -1,8 +1,8 @@
 # Steward Design Spec
 
 **Date:** 2026-12-27
-**Revision:** 33
-**Supersedes:** Revision 32
+**Revision:** 34
+**Supersedes:** Revision 33
 
 ## 1. Goal and non-goals
 
@@ -200,6 +200,7 @@ repos:
 - JSON parsing/re-serialization applies only to POST routes (model and OSV query/querybatch). OSV `GET /v1/vulns/<id>` requires an empty body, no query string, and one safe ID segment matching `^[A-Za-z0-9._:-]+$` (colon allowed for RHSA/ALSA/SUSE) but explicitly rejecting `..`, `/`, `%`, query strings, and non-empty bodies.
 - Proxy path handling is explicit: `model_upstream_url` and `model_proxy_url` are origin/root only (no `/v1` suffix). The proxy joins origin + normalized `/v1/...` exactly once (no duplicate `/v1`, no `..` or encoded traversal), upstream redirects are disabled, and upstream auth header follows `agent.provider`/`model_auth_header` (OpenAI `Authorization: Bearer`, Anthropic `x-api-key` plus forwarded `anthropic-version`). `/osv` is stripped before canonicalization and `/v1/...` is matched after normalization.
 - Optional repo fields: `required_checks: []`, `allow_empty_required_checks: false`, `approval_gated_checks: []`, `non_blocking_checks: []`, `chatops_deny_patterns: []`, `ready_grace_seconds: 120`, `waiting_ci_timeout_seconds: 3600`, `open_cr_limit: 3`, `security.interval_hours: 168`, `security.unavailable_backoff_hours: 6`, `security.allow_lockfile_changes: false`, `janitor_interval_hours: 168`, `janitor_unavailable_backoff_hours: 6`, `max_retries: 5`.
+- `status_reports` (optional; spec `docs/specs/2026-12-31-status-report-design.md`): named report sinks `{provider, repo, issue_title, min_interval_seconds}`; `repos[].status_report` references an alias. A status repository is a `draft-pr` entry exempt from worker-safety requirements (`required_checks`, `agent.sandbox: podman`), must carry no maintenance settings, must not reference an alias, and is skipped by every scanner and daemon loop; only `status-report`/`status-track` writes reach it.
 - `dependency_review` (optional, default disabled; requires `review: true`) enables dependency-update compatibility review per `docs/specs/2026-12-28-dependency-review-design.md`: `enabled: false`, `authors` (an alias into top-level `dependency_bots`, or an inline list for single-repository deployments), `post_comment: false`, `groups[]` (`name`, `packages`, `require_aligned: true`, optional `engines` mapping engine key to package name), `max_manifest_paths: 20`, `max_manifest_bytes: 1048576`. Bot authors are authorized by this list alone and must never be added to `allowed_authors`.
 - **`required_checks` and approval-gated/non-blocking check validation:** Every `mode: draft-pr` repo must configure non-empty `required_checks` by default so late-registering external CI (e.g., Drone/Jenkins registering after `ready_grace_seconds`) cannot cause premature ready; setting `allow_empty_required_checks: true` is an explicit opt-out that emits a prominent warning in `validate-config` and `doctor` (never allowed on `retro.target_repo`, which always requires non-empty `required_checks`). Any check name or POSIX glob in `approval_gated_checks` or `non_blocking_checks` that matches any entry in `required_checks` raises `ConfigError` at config load — required checks can never be excluded or downgraded.
 - Gitea `wip_prefixes` (non-empty list of strings, default `["WIP: ", "[WIP] "]`) belongs to `ProviderConfig` because `WORK_IN_PROGRESS_PREFIXES` is server-wide; `wip_prefixes[0]` is used when creating/converting a draft PR, and all configured prefixes are stripped iteratively when marking ready or cleaning untrusted issue titles.

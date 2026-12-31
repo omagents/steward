@@ -52,6 +52,8 @@ class ScanItem:
 class ScanResult:
     items: list[ScanItem] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    # Per-repository error texts for the same errors (status report health).
+    errors_by_repo: dict[str, list[str]] = field(default_factory=dict)
 
 
 def resolve_provider(providers: Any, repo: RepoConfig) -> SCMProvider:
@@ -917,6 +919,9 @@ def scan(
         refs = build_repo_refs(config)
     selected = sorted(kinds) if kinds is not None else list(_SCAN_BY_KIND)
     for repo in config.repos:
+        if repo.is_status_repo:
+            # Status repositories are report sinks, never maintenance targets (spec 2026-12-31 §4).
+            continue
         for kind in selected:
             scanner = _SCAN_BY_KIND.get(kind)
             if scanner is None:
@@ -924,8 +929,15 @@ def scan(
             try:
                 sub = scanner(config, providers, store, refs, repo, now=now)
             except Exception as exc:  # per-repo/kind error isolation
-                result.errors.append(f"{repo.key} {kind}: {type(exc).__name__}: {exc}")
+                message = f"{repo.key} {kind}: {type(exc).__name__}: {exc}"
+                result.errors.append(message)
+                result.errors_by_repo.setdefault(repo.key, []).append(
+                    f"{kind}: {type(exc).__name__}: {exc}"
+                )
                 continue
             result.items.extend(sub.items)
             result.errors.extend(sub.errors)
+            for error in sub.errors:
+                if error.startswith(f"{repo.key} "):
+                    result.errors_by_repo.setdefault(repo.key, []).append(error[len(repo.key) + 1:])
     return result

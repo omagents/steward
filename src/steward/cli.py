@@ -113,6 +113,10 @@ def doctor_report(
             except Exception as exc:
                 errors.append(f"provider {provider_cfg.name} auth failed: {exc}")
         for repo in config.repos:
+            if repo.is_status_repo:
+                # Status repositories are report sinks; their CI is never probed.
+                messages.append(f"repo {repo.key}: status repository (CI probe skipped)")
+                continue
             provider_cfg = next((p for p in config.providers if p.name == repo.provider), None)
             provider = provider_map.get(repo.provider)
             if provider is None or provider_cfg is None:
@@ -137,7 +141,9 @@ def doctor_report(
                 messages.append(f"repo {repo.key}: probe completed")
             except Exception as exc:
                 errors.append(f"repo {repo.key}: probe failed: {exc}")
-        all_observe_process = all(repo.mode == "observe" for repo in config.repos) and config.agent.sandbox == "process"
+        all_observe_process = all(
+            repo.mode == "observe" for repo in config.repos if not repo.is_status_repo
+        ) and config.agent.sandbox == "process"
         if all_observe_process:
             messages.append("observe-only process sandbox mode: skipping Podman/Pi smoke checks")
         else:
@@ -233,6 +239,59 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     for line in messages:
         print(line)
     return code
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    """Print the status report for one alias (or all) without writing anything."""
+    from steward.status_report import build_alias_report, uncovered_repositories
+
+    try:
+        config = _load(args)
+    except ConfigError as exc:
+        print(f"config error: {exc}", file=sys.stderr)
+        return 1
+    if not config.status_reports:
+        print("status_reports is not configured")
+        return 0
+    aliases = sorted(e.alias for e in config.status_reports)
+    if args.alias:
+        if args.alias not in aliases:
+            print(f"unknown status report alias {args.alias!r}; configured: {', '.join(aliases)}", file=sys.stderr)
+            return 2
+        aliases = [args.alias]
+    try:
+        store = create_store(config, writer=False)
+        try:
+            schema = store.schema_status()
+            if not schema.initialized or schema.pending_versions:
+                print(
+                    f"database schema pending migrations {list(schema.pending_versions)}; run `steward db migrate`",
+                    file=sys.stderr,
+                )
+                return 1
+            if args.json:
+                payload = []
+                for alias in aliases:
+                    _fp, _body, data = build_alias_report(config, store, alias)
+                    data["uncovered"] = uncovered_repositories(config, alias)
+                    payload.append(data)
+                print(json.dumps(payload, indent=2, sort_keys=True))
+                return 0
+            for index, alias in enumerate(aliases):
+                if index:
+                    print()
+                fp, body, _data = build_alias_report(config, store, alias)
+                print(body, end="")
+                print(f"fingerprint: {fp}")
+                uncovered = uncovered_repositories(config, alias)
+                if uncovered:
+                    print("uncovered (not in the issue body): " + ", ".join(uncovered))
+            return 0
+        finally:
+            store.close()
+    except StoreMigrationError as exc:
+        print(f"status error: {exc}", file=sys.stderr)
+        return 1
 
 
 def cmd_scan(args: argparse.Namespace) -> int:
@@ -730,6 +789,12 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("doctor")
     _add_config_arg(p)
     p.set_defaults(func=cmd_doctor)
+
+    p = sub.add_parser("status")
+    _add_config_arg(p)
+    p.add_argument("--alias")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_status)
 
     p = sub.add_parser("scan")
     _add_config_arg(p)
