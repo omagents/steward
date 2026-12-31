@@ -29,9 +29,11 @@ cleanup() {
 }
 trap cleanup EXIT TERM INT
 
-"$@" &
-CHILD_PID=$!
-wait "$CHILD_PID"
+# Preserve stdin for JSON-RPC clients; a bare background job in a
+# non-interactive shell would get /dev/null as stdin.
+# Run the worker command in the foreground so it keeps this process's stdin
+# (POSIX non-interactive shells give background jobs /dev/null on stdin).
+trap cleanup EXIT TERM INT
+"$@"
 STATUS=$?
-cleanup
 exit "$STATUS"

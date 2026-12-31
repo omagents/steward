@@ -1216,3 +1216,14 @@ Scope: `docs/specs/2026-12-31-status-report-design.md` Revision 8 (§6.8, Append
 - Orchestrator: dispatch `overview`, `track_open`, `track_close` events from the status pass (never for `closed_by_human`); failures never affect status-pass outcomes.
 - CLI: `steward status` and `steward doctor` show webhook format/events and failed deliveries without the URL.
 - Acceptance: `tests/test_status_webhook.py` (config, delivery, failure/redirect/transport, secret handling, CLI output) on SQLite and PostgreSQL; the Gitea live-provider E2E delivers to a loopback HTTP sink (overview/track open/track close, idle silence, human-close silence, no secret leakage).
+
+### Task 24: Worker runtime hardening from the kimi-flash pilot rehearsal
+
+Scope: fixes found by a real end-to-end rehearsal on disposable Gitea 1.22.6 with the local kimi-flash model (`docs/runbooks/pilot-openstor.md` §10).
+
+- `containers/Containerfile`: create `/run/steward` for per-task mounts.
+- `containers/forwarder.sh`: run the worker command in the foreground so stdin (Pi JSON-RPC) is preserved; CI image smoke checks the directory.
+- `src/steward/sandbox.py`: worker workspace/socket ACL grants using the rootless subuid mapping; explicit `--env K=V` for non-secret worker env (token by name only); `-i` for podman; writable fresh per-task `home`; `ProcessRunner` marker-triggered stdin close using `read1`.
+- `src/steward/pi_rpc.py`: keep daemon runtime paths for the host podman process; keep stdin open until `agent_settled`.
+- `src/steward/orchestrator.py`: regrant workspace ACLs after writing Pi models config; extract assistant text from Pi RPC JSONL (`_worker_output_text`).
+- Acceptance: new unit tests (`tests/test_sandbox_worker.py`, `tests/test_worker_output.py`), real podman integration ACL test, full offline + PostgreSQL suites, real Gitea E2E, and the Gitea/kimi-flash rehearsal (draft PR, ready, review, reply).

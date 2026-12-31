@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Worker runtime hardening from the real kimi-flash pilot rehearsal on disposable Gitea:
+  - delivery image creates `/run/steward` so per-task `home`/`cache`/`tmp` mounts resolve;
+  - worker forwarder runs the worker command in the foreground so Pi JSON-RPC stdin is preserved, and podman runs with `-i`;
+  - rootless worker workspace and egress socket receive POSIX ACL grants for the mapped worker UID/GID (including a default ACL that survives the generated Pi config), and workspace ACLs are regranted after the models config is written;
+  - the host-side podman process keeps the daemon's `HOME`/`XDG_*`/`TMPDIR`, non-secret container environment is passed explicitly while the scoped proxy token stays inherited by name;
+  - the fresh per-task `home` is mounted writable because Pi 1.12 creates its own lock/state files there;
+  - the Pi RPC client keeps stdin open until `agent_settled` and extracts assistant text from the JSONL event stream instead of publishing raw RPC records (fixes reply/PR/review bodies).
+
 ## [0.3.0] - 2026-12-31
 
 ### Added

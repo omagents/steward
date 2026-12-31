@@ -147,13 +147,18 @@ def test_sandbox_profile_labels_mounts_env_and_modes(tmp_path: Path):
     assert "scoped-token" not in text_argv  # scoped token comes from runner env, never argv
     assert "ghs_" not in text_argv
     assert "sk-" not in text_argv
-    # daemon state dir is never mounted as a directory; only task workspace + read-only home + socket
+    # daemon state dir is never mounted as a directory; only the fresh per-task
+    # workspace (repo/cache/tmp/home) and the egress socket are mounted
     mounts = [argv[i + 1] for i, value in enumerate(argv) if value == "--mount"]
     mount_text = " ".join(mounts)
     assert f"source={tmp_path / 'state'}," not in mount_text
     assert "state.db" not in mount_text
     assert any("workspaces" in mount for mount in mounts)
-    assert any("ro" in mount or "readonly" in mount for mount in mounts)
+    # root and extraction repo mounts stay read-only; the fresh per-task home
+    # is writable because Pi needs its own state directory (trust/lock files).
+    assert any("destination=/work/repo,rw" in mount for mount in mounts)
+    assert any("destination=/run/steward/home,rw" in mount for mount in mounts)
+    assert "-i" in argv
     assert any("egress.sock" in mount for mount in mounts)
 
     with pytest.raises(SandboxError):
@@ -531,6 +536,7 @@ def test_container_files_start_forwarder_only_when_socket_present():
     assert "trap" in forwarder
     assert "ddslop" in forwarder
     assert "-S" in forwarder  # socket presence check
+    assert '"$@"\n' in forwarder  # RPC stdin must survive the forwarder
     # One delivery image for both roles: the forwarder is the WORKER entrypoint,
     # both roles run as uid 10001, and nested rootless podman (option B) is present.
     assert "COPY containers/forwarder.sh /usr/local/bin/steward-forwarder" in containerfile
@@ -560,3 +566,131 @@ def test_pi_includes_steward_provider_model_and_container_no_new_privileges(tmp_
     assert "proxy-secret" not in " ".join(container)
     assert "--env" in container
     assert "STEWARD_MODEL_PROXY_TOKEN" in container
+    # The token is passed by environment name only; non-secret worker env is
+    # explicit so the host podman process can keep the daemon's HOME.
+    assert container[container.index("STEWARD_MODEL_PROXY_TOKEN") - 1] == "--env"
+    assert "STEWARD_MODEL_PROXY_TOKEN" not in [a.split("=", 1)[0] for a in container if "=" in a]
+    assert "PATH=/usr/bin" in container
+
+
+# --- worker ACL grants (rootless mapped uid/gid) ---------------------------------
+
+
+def test_worker_mapped_ids_computes_subid_offset(monkeypatch):
+    from steward import sandbox
+
+    monkeypatch.setattr(sandbox, "_subid_start", lambda path, name: 100000 if path.endswith("subuid") else 200000)
+    assert sandbox.worker_mapped_ids(10001, 10001) == (110000, 210000)
+    monkeypatch.setattr(sandbox, "_subid_start", lambda path, name: None)
+    assert sandbox.worker_mapped_ids(10001, 10001) == (None, None)
+
+
+def test_grant_worker_workspace_access_invokes_setfacl(tmp_path, monkeypatch):
+    from steward import sandbox
+
+    calls = []
+    monkeypatch.setattr(sandbox, "_subid_start", lambda path, name: 100000)
+    monkeypatch.setattr(sandbox, "_run_setfacl", lambda args, timeout=30: calls.append(args) or True)
+    workspace = tmp_path / "ws"
+    (workspace / "repo").mkdir(parents=True)
+    assert sandbox.grant_worker_workspace_access(workspace) is True
+    assert ["-R", "-m", "u:110000:rwX,g:110000:rwX", str(workspace)] in calls
+    expected_spec = "u::rwx,u:110000:rwx,g::rwx,g:110000:rwx,o::r-x,m::rwx"
+    default_calls = [c for c in calls if c[:3] == ["-d", "-m", expected_spec]]
+    assert {c[-1] for c in default_calls} == {str(workspace), str(workspace / "repo")}
+
+
+def test_grant_worker_socket_access_grants_rw_and_traverse(tmp_path, monkeypatch):
+    from steward import sandbox
+
+    calls = []
+    monkeypatch.setattr(sandbox, "_subid_start", lambda path, name: 100000)
+    monkeypatch.setattr(sandbox, "_run_setfacl", lambda args, timeout=30: calls.append(args) or True)
+    run = tmp_path / "run"
+    run.mkdir()
+    sock = run / "egress.sock"
+    sock.write_text("")
+    assert sandbox.grant_worker_socket_access(sock) is True
+    assert ["-m", "u:110000:rw,g:110000:rw", str(sock)] in calls
+    assert ["-m", "u:110000:--x,g:110000:--x", str(run)] in calls
+
+
+def test_grant_worker_access_degrades_without_subid_ranges(tmp_path, monkeypatch):
+    from steward import sandbox
+
+    calls = []
+    monkeypatch.setattr(sandbox, "_subid_start", lambda path, name: None)
+    monkeypatch.setattr(sandbox, "_run_setfacl", lambda args, timeout=30: calls.append(args) or True)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    assert sandbox.grant_worker_workspace_access(workspace) is False
+    assert sandbox.grant_worker_socket_access(workspace / "sock") is False
+    assert calls == []
+
+
+
+def test_pi_rpc_host_env_keeps_daemon_runtime_dirs(tmp_path, monkeypatch):
+    import os
+
+    from steward.sandbox import SandboxProfile
+
+    agent = default_agent(model="gemini-x")
+    profile = SandboxProfile(
+        profile="podman",
+        agent=agent,
+        state_dir=tmp_path / "state",
+        workspace_root=tmp_path / "workspaces",
+        egress_socket_path=tmp_path / "state" / "egress.sock",
+    )
+
+    class CaptureRunner(FakeRunner):
+        def __init__(self):
+            super().__init__()
+            self.captured_env = None
+            self.captured_argv = None
+
+        def run(self, argv, *, env=None, input_bytes=None, **kwargs):
+            if self.captured_argv is None:
+                self.captured_argv = list(argv)
+                self.captured_env = dict(env or {})
+            return super().run(argv, env=env, input_bytes=input_bytes, **kwargs)
+
+    runner = CaptureRunner()
+    worker = PiRpcWorker(agent=agent, sandbox=profile, runner=runner)
+    monkeypatch.setenv("HOME", "/daemon/home")
+    monkeypatch.setenv("XDG_DATA_HOME", "/daemon/data")
+    workspace = tmp_path / "workspaces" / "task"
+    worker.run(
+        workspace,
+        "hello",
+        tmp_path / "artifacts",
+        env={
+            "PATH": "/usr/bin",
+            "HOME": "/run/steward/home",
+            "XDG_DATA_HOME": "/worker/data",
+            "STEWARD_MODEL_PROXY_TOKEN": "proxy-secret",
+        },
+    )
+    assert runner.captured_env["HOME"] == "/daemon/home"
+    assert runner.captured_env["XDG_DATA_HOME"] == "/daemon/data"
+    assert runner.captured_env["STEWARD_MODEL_PROXY_TOKEN"] == "proxy-secret"
+    assert "HOME=/run/steward/home" in runner.captured_argv
+    assert "proxy-secret" not in " ".join(runner.captured_argv)
+
+
+def test_process_runner_closes_stdin_when_stdout_marker_settles():
+    from steward.sandbox import ProcessRunner
+
+    runner = ProcessRunner()
+    marker = b'"type":"agent_settled"'
+    script = "printf '%s\\n' '" + marker.decode() + "'; cat >/dev/null; echo done"
+    result = runner.run(
+        ["sh", "-c", script],
+        env={"PATH": "/usr/bin:/bin"},
+        input_bytes=b"prompt\n",
+        timeout=10,
+        max_stdout_bytes=100000,
+        stdin_close_on_marker=marker,
+    )
+    assert not result.timed_out
+    assert b"done" in result.stdout

@@ -82,6 +82,7 @@ jobs:
           podman run --rm --network=none --entrypoint pi "${CI_TAG}" --version
           podman run --rm --network=none --entrypoint steward "${CI_TAG}" --help >/dev/null
           podman run --rm --network=none --entrypoint python "${CI_TAG}" -c "from steward.prompts import TEMPLATE_NAMES, load_template; [load_template(n) for n in TEMPLATE_NAMES]"
+          podman run --rm --network=none --entrypoint sh "${CI_TAG}" -c "test -d /run/steward && test -d /var/lib/steward"
       - name: Save image artifact
         run: podman save -o steward-image.tar "${CI_TAG}"
       - uses: actions/upload-artifact@v7

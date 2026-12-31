@@ -128,7 +128,16 @@ class PiRpcWorker:
 
         started = time.monotonic()
         try:
-            host_env = dict(worker_env)
+            host_env = {**os.environ, **worker_env}
+            # Rootless podman needs the daemon's own runtime paths (HOME/XDG/
+            # TMPDIR) to find its storage and configuration. The worker values
+            # for those keys are passed explicitly to the container by
+            # build_container_argv; the proxy token stays inherited by name.
+            for key in ("HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR", "TMPDIR"):
+                if key in os.environ:
+                    host_env[key] = os.environ[key]
+                else:
+                    host_env.pop(key, None)
             # The daemon needs its own PATH to locate podman; worker_env PATH
             # remains the minimal value used inside the container.
             host_env["PATH"] = os.environ.get("PATH", worker_env.get("PATH", "/usr/bin:/bin"))
@@ -138,6 +147,7 @@ class PiRpcWorker:
                 input_bytes=rpc_input,
                 timeout=self.agent.timeout_seconds,
                 max_stdout_bytes=self.agent.max_worker_output_bytes,
+                stdin_close_on_marker=b'"type":"agent_settled"',
             )
         finally:
             duration = time.monotonic() - started

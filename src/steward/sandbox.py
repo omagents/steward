@@ -54,6 +54,7 @@ class ProcessRunner:
         timeout: float | None = None,
         max_stdout_bytes: int | None = None,
         cwd: str | Path | None = None,
+        stdin_close_on_marker: bytes | None = None,
         **kwargs: Any,
     ) -> CommandResult:
         proc = subprocess.Popen(
@@ -67,14 +68,36 @@ class ProcessRunner:
         )
         stdout_chunks: list[bytes] = []
         stderr_chunks: list[bytes] = []
-        state = {"stdout_bytes": 0, "budget": False}
+        state = {
+            "stdout_bytes": 0,
+            "budget": False,
+            "stdin_closed": False,
+            "tail": b"",
+        }
 
-        def read_stream(stream: Any, chunks: list[bytes], cap: int | None) -> None:
+        def read_stream(
+            stream: Any,
+            chunks: list[bytes],
+            cap: int | None,
+            marker: bytes | None = None,
+        ) -> None:
             try:
+                reader = getattr(stream, "read1", stream.read)
                 while True:
-                    chunk = stream.read(4096)
+                    chunk = reader(4096)
                     if not chunk:
                         break
+                    if marker is not None and not state["stdin_closed"]:
+                        window = state["tail"] + chunk
+                        if marker in window:
+                            state["stdin_closed"] = True
+                            stdin_pipe = proc.stdin
+                            if stdin_pipe is not None:
+                                try:
+                                    stdin_pipe.close()
+                                except (BrokenPipeError, OSError, ValueError):
+                                    pass
+                        state["tail"] = window[-len(marker):]
                     if cap is not None and len(chunks) == 0:
                         total = len(chunk)
                     else:
@@ -96,13 +119,15 @@ class ProcessRunner:
                 return
             try:
                 proc.stdin.write(input_bytes)
-                proc.stdin.close()
+                proc.stdin.flush()
+                if stdin_close_on_marker is None:
+                    proc.stdin.close()
             except (BrokenPipeError, OSError, ValueError):
                 return
 
         stdout_thread = threading.Thread(
             target=read_stream,
-            args=(proc.stdout, stdout_chunks, max_stdout_bytes),
+            args=(proc.stdout, stdout_chunks, max_stdout_bytes, stdin_close_on_marker),
             daemon=True,
         )
         stderr_thread = threading.Thread(
@@ -217,6 +242,7 @@ class SandboxProfile:
         argv: list[str] = [
             "podman",
             "run",
+            "-i",
             "--rm",
             "--name",
             container_name,
@@ -241,7 +267,7 @@ class SandboxProfile:
                     "--mount",
                     f"type=bind,source={workspace / 'tmp'},destination=/run/steward/tmp,rw",
                     "--mount",
-                    f"type=bind,source={workspace / 'home'},destination=/run/steward/home,readonly",
+                    f"type=bind,source={workspace / 'home'},destination=/run/steward/home,rw",
                 ]
             )
         if tmpfs_tmp:
@@ -253,9 +279,15 @@ class SandboxProfile:
                     f"type=bind,source={self.egress_socket_path},destination={self.agent.container_socket_path}",
                 ]
             )
-        for key in env:
-            # Values come from the runner environment, never command argv.
-            argv.extend(["--env", key])
+        for key, value in env.items():
+            if key == "STEWARD_MODEL_PROXY_TOKEN":
+                # The scoped proxy token is inherited from the podman process
+                # environment by name and never appears in argv.
+                argv.extend(["--env", key])
+            else:
+                # Non-secret container environment is passed explicitly so the
+                # podman process itself can keep the daemon's HOME/XDG paths.
+                argv.extend(["--env", f"{key}={value}"])
         argv.append(image)
         argv.extend(command)
         return argv
@@ -267,6 +299,130 @@ class SandboxProfile:
 def worker_container_name(workspace: Path, role: str = "pi") -> str:
     digest = hashlib.sha256(str(Path(workspace)).encode("utf-8")).hexdigest()[:16]
     return f"steward-{role}-{digest}"
+
+
+def _subid_start(path: str, name: str) -> int | None:
+    try:
+        with open(path, encoding="utf-8") as handle:
+            for line in handle:
+                parts = line.strip().split(":")
+                if len(parts) >= 2 and parts[0] == name:
+                    return int(parts[1])
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def worker_mapped_ids(container_uid: int, container_gid: int) -> tuple[int | None, int | None]:
+    """Host-side ids of the rootless worker process for ACL grants.
+
+    Rootless Podman maps container uid 0 to the daemon user and container
+    uid/gid N (N >= 1) to ``subuid_start + N - 1``. Returns (None, None) when
+    the subid ranges are unavailable so callers can degrade gracefully.
+    """
+    import pwd
+
+    try:
+        name = pwd.getpwuid(os.getuid()).pw_name
+    except KeyError:
+        return None, None
+    uid_start = _subid_start("/etc/subuid", name)
+    gid_start = _subid_start("/etc/subgid", name)
+    mapped_uid = uid_start + container_uid - 1 if uid_start is not None and container_uid >= 1 else None
+    mapped_gid = gid_start + container_gid - 1 if gid_start is not None and container_gid >= 1 else None
+    return mapped_uid, mapped_gid
+
+
+def _run_setfacl(args: Sequence[str], timeout: float = 30) -> bool:
+    try:
+        result = subprocess.run(
+            ["setfacl", *args],
+            capture_output=True,
+            timeout=timeout,
+            env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0
+
+
+def grant_worker_workspace_access(
+    workspace: Path,
+    *,
+    container_uid: int = 10001,
+    container_gid: int = 10001,
+    recursive: bool = True,
+) -> bool:
+    """Grant the mapped rootless worker rw access to a workspace via POSIX ACLs.
+
+    The daemon owns the workspace and keeps ownership; only the mapped worker
+    uid/gid receives ACL entries. Default ACLs on directories let files the
+    worker or the daemon creates later stay accessible to both. Best-effort:
+    when setfacl or the subid ranges are unavailable the sandbox still starts
+    and the permission failure surfaces on the first worker command.
+    """
+    uid, gid = worker_mapped_ids(container_uid, container_gid)
+    workspace = Path(workspace)
+    if uid is None and gid is None:
+        return False
+    entries: list[str] = []
+    if uid is not None:
+        entries.append(f"u:{uid}:rwX")
+    if gid is not None:
+        entries.append(f"g:{gid}:rwX")
+    if not entries:
+        return False
+    spec = ",".join(entries)
+    ok = True
+    args = ["-m", spec]
+    if recursive:
+        args.insert(0, "-R")
+    ok = _run_setfacl([*args, str(workspace)]) and ok
+    # Full default ACL: the worker keeps rw on everything it creates (the
+    # kernel intersects permissions with the requested create mode, so regular
+    # files get rw and directories rwx) while the daemon owner retains read
+    # access to inspect worker output.
+    default_entries: list[str] = ["u::rwx"]
+    if uid is not None:
+        default_entries.append(f"u:{uid}:rwx")
+    default_entries.append("g::rwx")
+    if gid is not None:
+        default_entries.append(f"g:{gid}:rwx")
+    default_entries.extend(["o::r-x", "m::rwx"])
+    default_spec = ",".join(default_entries)
+    if workspace.is_dir():
+        for root, dirs, _files in os.walk(workspace):
+            for directory in [root, *[os.path.join(root, d) for d in dirs]]:
+                ok = _run_setfacl(["-d", "-m", default_spec, directory]) and ok
+    return ok
+
+
+def grant_worker_socket_access(
+    socket_path: Path,
+    *,
+    container_uid: int = 10001,
+    container_gid: int = 10001,
+) -> bool:
+    """Grant the mapped rootless worker read/write on the daemon egress socket."""
+    uid, gid = worker_mapped_ids(container_uid, container_gid)
+    if uid is None and gid is None:
+        return False
+    socket_path = Path(socket_path)
+    entries: list[str] = []
+    traverse: list[str] = []
+    if uid is not None:
+        entries.append(f"u:{uid}:rw")
+        traverse.append(f"u:{uid}:--x")
+    if gid is not None:
+        entries.append(f"g:{gid}:rw")
+        traverse.append(f"g:{gid}:--x")
+    ok = True
+    if socket_path.exists():
+        ok = _run_setfacl(["-m", ",".join(entries), str(socket_path)]) and ok
+    parent = socket_path.parent
+    if parent.is_dir():
+        ok = _run_setfacl(["-m", ",".join(traverse), str(parent)]) and ok
+    return ok
 
 
 def safe_read_regular_file(path: Path | str, max_bytes: int) -> bytes:
@@ -422,6 +578,12 @@ class WorkspaceManager:
                 os.chmod(sub, 0o700)
             except OSError:
                 pass
+        grant_worker_workspace_access(
+            path,
+            container_uid=self.profile.agent.container_uid,
+            container_gid=self.profile.agent.container_gid,
+            recursive=True,
+        )
         return path
 
     def prepare_empty_workspace(self, work_key: str) -> Path:
@@ -493,6 +655,12 @@ class WorkspaceManager:
                 self.last_base_sha = head
         except Exception:
             self.last_base_sha = "HEAD"
+        grant_worker_workspace_access(
+            workspace,
+            container_uid=self.profile.agent.container_uid,
+            container_gid=self.profile.agent.container_gid,
+            recursive=True,
+        )
         return workspace
 
     def remove_container(self, container_name: str) -> None:

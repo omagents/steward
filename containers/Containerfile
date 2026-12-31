@@ -53,8 +53,8 @@ RUN ln -sf /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
 RUN useradd --uid 10001 --create-home --home-dir /home/steward --shell /usr/sbin/nologin steward \
     && (grep -q '^steward:' /etc/subuid || echo "steward:100000:65536" >> /etc/subuid) \
     && (grep -q '^steward:' /etc/subgid || echo "steward:100000:65536" >> /etc/subgid) \
-    && mkdir -p /var/lib/steward /work \
-    && chown -R steward:steward /var/lib/steward /work
+    && mkdir -p /var/lib/steward /work /run/steward \
+    && chown -R steward:steward /var/lib/steward /work /run/steward
 
 WORKDIR /work
 # The daemon locates prompts relative to the repository layout (parents[2] of

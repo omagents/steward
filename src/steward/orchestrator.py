@@ -43,9 +43,11 @@ from steward.reconcile import (
 from steward.retro import run_retro_once
 from steward.sandbox import (
     ProcessRunner,
-    SandboxProfile,
     SandboxError,
+    SandboxProfile,
     WorkspaceManager,
+    grant_worker_socket_access,
+    grant_worker_workspace_access,
     worker_container_name,
 )
 from steward.scan import ScanItem, ScanResult, build_repo_refs, resolve_provider, scan as run_scan
@@ -135,31 +137,72 @@ def _all_secrets(config: Config, provider: Any = None) -> list[str]:
     return sorted(values)
 
 
+def _message_content_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                if item.get("type") == "text" and isinstance(item.get("text"), str):
+                    parts.append(item["text"])
+                elif isinstance(item.get("text"), str) and "type" not in item:
+                    parts.append(item["text"])
+        return "".join(parts)
+    return ""
+
+
 def _worker_output_text(path: Any) -> str:
+    """Extract the worker's textual result from a Pi RPC JSONL stream or plain text."""
     try:
         raw = Path(path).read_text(encoding="utf-8", errors="replace")
     except OSError:
         return ""
     stripped = raw.strip()
-    if stripped.startswith("{") or stripped.startswith("["):
-        return stripped
-    collected: list[str] = []
-    for line in raw.splitlines():
-        line = line.strip()
-        if not line:
-            continue
+    if not stripped:
+        return ""
+    assistant_texts: list[str] = []
+    streamed: list[str] = []
+    fallback_lines: list[str] = []
+    nonempty_lines = [line for line in stripped.splitlines() if line.strip()]
+    for line in nonempty_lines:
+        stripped_line = line.strip()
         try:
-            event = json.loads(line)
+            event = json.loads(stripped_line)
         except json.JSONDecodeError:
-            collected.append(line)
+            fallback_lines.append(stripped_line)
             continue
-        if isinstance(event, dict):
+        if not isinstance(event, dict):
+            fallback_lines.append(stripped_line)
+            continue
+        event_type = event.get("type")
+        if event_type == "message_update":
+            update = event.get("assistantMessageEvent")
+            if isinstance(update, dict) and update.get("type") == "text_delta":
+                delta = update.get("delta")
+                if isinstance(delta, str):
+                    streamed.append(delta)
+        elif event_type == "message_end":
+            message = event.get("message")
+            if isinstance(message, dict) and message.get("role") == "assistant":
+                text = _message_content_text(message.get("content"))
+                if text.strip():
+                    assistant_texts.append(text.strip())
+        else:
             for key in ("message", "text", "content", "result"):
                 value = event.get(key)
                 if isinstance(value, str) and value.strip():
-                    collected.append(value)
+                    fallback_lines.append(value.strip())
                     break
-    return "\n".join(collected).strip() or stripped
+    if assistant_texts:
+        return assistant_texts[-1]
+    if streamed:
+        return "".join(streamed).strip()
+    if len(nonempty_lines) == 1 and stripped.startswith(("{", "[")):
+        return stripped
+    return "\n".join(fallback_lines).strip() or stripped
 
 
 class StewardDaemon:
@@ -280,10 +323,20 @@ class StewardDaemon:
             )
             self.proxy.start()
             self._started_proxy = True
+            grant_worker_socket_access(
+                Path(self.config.egress_proxy.socket_path),
+                container_uid=self.config.agent.container_uid,
+                container_gid=self.config.agent.container_gid,
+            )
         elif not self._started_proxy and hasattr(self.proxy, "start"):
             try:
                 self.proxy.start()
                 self._started_proxy = True
+                grant_worker_socket_access(
+                    Path(self.config.egress_proxy.socket_path),
+                    container_uid=self.config.agent.container_uid,
+                    container_gid=self.config.agent.container_gid,
+                )
             except Exception:
                 pass
         return self.proxy
@@ -1009,6 +1062,15 @@ class StewardDaemon:
                     model=self.config.agent.model,
                     model_proxy_url=self.config.agent.model_proxy_url,
                 )
+                if self.config.agent.sandbox == "podman":
+                    # write_pi_models_config narrows home modes, which clears
+                    # the ACL mask; regrant the mapped worker its rw entries.
+                    grant_worker_workspace_access(
+                        Path(workspace),
+                        container_uid=self.config.agent.container_uid,
+                        container_gid=self.config.agent.container_gid,
+                        recursive=True,
+                    )
             except Exception:
                 pass
             worker_env = build_worker_env(
@@ -2020,6 +2082,13 @@ class StewardDaemon:
                         model=self_agent.model,
                         model_proxy_url=self_agent.model_proxy_url,
                     )
+                    if self_config.agent.sandbox == "podman":
+                        grant_worker_workspace_access(
+                            Path(workspace),
+                            container_uid=self_config.agent.container_uid,
+                            container_gid=self_config.agent.container_gid,
+                            recursive=True,
+                        )
                     env = build_worker_env(
                         dict(os.environ),
                         container_sandbox_home=Path("/run/steward/home"),

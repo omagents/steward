@@ -146,3 +146,33 @@ def test_real_git_and_podman_sandbox_isolation_and_extraction(tmp_path: Path):
     assert not marker.exists(), "host-side hook/fsmonitor must never execute"
     # C2 is read-only and must not write into repo/
     assert "tests/test_new.py" in (repo / "tests" / "test_new.py").as_posix() or (repo / "tests" / "test_new.py").exists()
+
+
+def test_worker_acl_allows_container_write_to_workspace(tmp_path: Path):
+    image = os.environ.get("STEWARD_TEST_WORKER_IMAGE", "")
+    assert image, "STEWARD_TEST_WORKER_IMAGE must point to the pinned worker image"
+    import shutil
+
+    if not shutil.which("setfacl"):
+        pytest.skip("setfacl is not installed")
+    from steward.sandbox import grant_worker_workspace_access, worker_mapped_ids
+
+    if worker_mapped_ids(10001, 10001) == (None, None):
+        pytest.skip("subuid/subgid ranges are not configured for this user")
+    workspace = tmp_path / "ws"
+    (workspace / "repo").mkdir(parents=True, mode=0o700)
+    (workspace / "repo" / "f.txt").write_text("base\n")
+    assert grant_worker_workspace_access(workspace) is True
+    proc = subprocess.run(
+        [
+            "podman", "run", "--rm", "--network=none", "--user", "10001:10001",
+            "--mount", f"type=bind,source={workspace / 'repo'},destination=/work/repo,rw",
+            "--entrypoint", "/bin/sh", image, "-c",
+            "cat /work/repo/f.txt && echo changed > /work/repo/f.txt && echo new > /work/repo/g.txt",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert (workspace / "repo" / "f.txt").read_text() == "changed\n"
+    assert (workspace / "repo" / "g.txt").read_text() == "new\n"

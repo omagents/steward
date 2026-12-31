@@ -163,3 +163,16 @@ steward doctor --config config/steward.yaml
 2. 在真实 issue 上贴 `steward:reply` / `steward:ready`，观察一次完整 issue → Draft PR → GitHub Actions → Ready → review 流程，并人工合并；
 3. 制造一次 CI 失败，验证有界修复循环（≤3 次）；
 4. 记录第 5 节度量并完成试点 go/no-go 勾选。
+
+## 10. 一次性 Gitea + kimi-flash 真实闭环演练（2026-12-31）
+
+环境：一次性 Gitea 1.22.6（本机 loopback）；`steward:ready`/`steward:reply` 标签由独立写者账号 `e2e-writer` 添加，Steward bot 为另一个账号；模型为本机 Pi 配置对应的 `kimi-flash`（经 daemon 侧 ModelProxy，真实密钥仅存在于临时 0600 文件并在演练后删除）；worker 使用由 `containers/Containerfile` 构建的交付镜像与真实 rootless Podman sandbox。演练仓库为种子化的 Python 小仓库（`app.py`/`test_app.py`/`README.md`/`.gitignore`）。
+
+演练结果（全部成功）：
+
+- issue #2 打 `steward:reply` → Pi 只读 worker 生成简洁正确的回答，Steward 发布评论并切换为 `steward:replied`（marker 含 request id 与 reset generation）。
+- issue #1 打 `steward:ready` → Pi worker 在 sandbox 中修改 `app.py` 与 `test_app.py`；Publisher 推送 `steward/issue-1-<ts>` 分支并创建 Draft PR（标题带 `WIP:`，正文与 diff 正确）。
+- 在 head SHA 上报 `test` commit status 成功 → 下一轮 Steward 将 PR 转 Ready（去除 Draft/WIP），再下一轮对同一 head 发布结构化 review comment（含 `expected_head_sha` 与 `steward:review head=...` marker），从不 approve/merge。
+- 演练中暴露并修复的真实运行时缺陷见父规范 Revision 37 与 `CHANGELOG.md`（`/run/steward` 目录、forwarder stdin、ACL 权限、host podman 环境、可写 per-task home、Pi RPC stdin/settled 与文本提取）。
+
+仍未完成（需要真实 GitHub bot 身份）：`openstor/openstor` 的真实 draft-pr 试点需要第二个 GitHub 身份作为 Steward bot——标签授权不变量要求贴标写者 ≠ bot 账号；当前本机只有 `duanhongyi` 一个 GitHub token，且没有已配置的 GitHub App（`auth_type: github_app` 推荐）。准备好 GitHub App（`app_id`/`installation_id`/`private_key`）或独立 bot 账号 token 后，可按 §2–§3 在 `openstor/openstor` 上执行真实 issue → Draft PR → GitHub Actions → Ready → review → 人工合并，并用 GitHub 失败日志验证 CI 修复循环。
