@@ -4,7 +4,7 @@ import os
 
 import pytest
 
-from tests.e2e.live_provider_smoke import run_gitea, run_github, run_gitlab
+from tests.e2e.live_provider_smoke import run_gitea, run_gitea_status_report, run_github, run_gitlab
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("STEWARD_RUN_PROVIDER_E2E") != "1",
@@ -16,6 +16,13 @@ def test_live_gitea_provider():
     if not os.environ.get("STEWARD_E2E_GITEA_TOKEN"):
         pytest.skip("Gitea E2E environment not configured")
     result = run_gitea()
+    assert result["checks"] == "pass"
+
+
+def test_live_gitea_status_report():
+    if not os.environ.get("STEWARD_E2E_GITEA_STATUS_REPO"):
+        pytest.skip("Gitea status-report E2E environment not configured")
+    result = run_gitea_status_report()
     assert result["checks"] == "pass"
 
 

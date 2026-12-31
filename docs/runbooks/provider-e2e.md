@@ -45,6 +45,7 @@ podman run -d --name steward-e2e-gitea \
 - 创建 admin token（`write:admin,write:repository,write:issue`）。
 - 创建独立 writer 用户和 writer token（`write:repository,write:issue`）。
 - 创建私有测试仓库并把 writer 加为 `write` collaborator。
+- 创建私有状态仓库 `steward-e2e-status`（`STEWARD_E2E_GITEA_STATUS_REPO`），供状态报告 E2E 使用（`run_gitea_status_report`：概览创建/空闲不写/变更重写、needs_human 阻塞、重置关闭追踪、人工关闭不复开、崩溃恢复收养已有 issue）。
 - 用 writer 应用 `steward:ready`；admin/bot 自己的 label 必须被授权逻辑拒绝。
 
 环境变量：
@@ -137,7 +138,7 @@ STEWARD_RUN_PROVIDER_E2E=1 .omagents/venv/bin/python -m pytest tests/e2e/test_li
 | `test` | push / PR / 定时 / 手动 | 离线单元与契约测试，Python 3.12 与 3.13，PostgreSQL 16 service 容器 | 无 |
 | `image` | 同上 | 构建单一交付镜像 `containers/Containerfile`（daemon 与 worker 同一工件），冒烟两个角色并保存为构件；push main 时推送 `ghcr.io/omagents/steward:canary` | 无 |
 | `sandbox` | 同上 | 以 worker 角色运行该交付镜像，执行真实 rootless podman 集成测试 | 无 |
-| `e2e-gitea` | 同上 | Gitea 1.22.6 service 容器 + `provision-gitea.sh`（安装表单、admin/writer 用户与令牌、私有仓库与协作者），然后运行 Gitea 腿 | 无 |
+| `e2e-gitea` | 同上 | Gitea 1.22.6 service 容器 + `provision-gitea.sh`（安装表单、admin/writer 用户与令牌、私有仓库、状态仓库与协作者），然后运行 Gitea 腿（含状态报告 E2E） | 无 |
 | `e2e-gitlab` | **非 PR**（push main / 定时 / 手动） | `docker-compose.gitlab.yaml` 拉起 GitLab CE 17.5.2 与带 git 的 shell runner；`provision-gitlab.sh` 通过 API 创建 root/writer 令牌、group/project、runner（`run_untagged=true`） | 无 |
 | `e2e-github` | **非 PR** | 真实 GitHub 腿 | 仓库 secret `STEWARD_E2E_GITHUB_TOKEN`（仅限专用测试仓库的 PAT）+ 仓库变量 `STEWARD_E2E_GITHUB_REPO`（专用私有测试仓库，如 `duanhongyi/steward-e2e-20261228`）；未配置时该作业会以警告跳过 |
 

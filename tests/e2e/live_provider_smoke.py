@@ -411,3 +411,229 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
+def run_gitea_status_report() -> dict[str, Any]:
+    """Live status-report pass against the disposable Gitea status repository.
+
+    Covers the spec 2026-12-31 §9 Phase 1/2 exit criteria: one rewrite per state
+    change, none while idle, none while a status-report ticket is `needs_human`,
+    tracking open/close on reset, a human-closed issue not reopened, and crash
+    recovery adopting an already-created tracking issue.
+    """
+    import hashlib
+    from dataclasses import replace
+
+    from steward.config import (
+        AgentConfig,
+        Config,
+        EgressProxyConfig,
+        RepoConfig,
+        RetroConfig,
+        ServerConfig,
+        StatusReportConfig,
+        StorageConfig,
+        repo_key_for,
+    )
+    from steward.orchestrator import StewardDaemon
+    from steward.publish import Publisher
+    from steward.scan import ScanResult
+    from steward.state import RunSummary
+    from steward.store import SqliteStore, Ticket
+    from steward.status_report import build_alias_report
+
+    url = required("STEWARD_E2E_GITEA_URL")
+    token = required("STEWARD_E2E_GITEA_TOKEN")
+    repo_path = required("STEWARD_E2E_GITEA_REPO")
+    status_repo_path = required("STEWARD_E2E_GITEA_STATUS_REPO")
+    alias = f"e2e-{int(time.time())}"
+    target_url = f"{url}/{repo_path}"
+    status_url = f"{url}/{status_repo_path}"
+    provider_cfg = ProviderConfig(name="e2e", type="gitea", url=url, token=token)
+    provider = GiteaProvider(name="e2e", url=url, token=token, client=api_client(url, token, "gitea"))
+    status_ref = build_repo_ref(provider_cfg, status_url)
+    target_key = repo_key_for("e2e", target_url)
+    status_key = repo_key_for("e2e", status_url)
+    base_number = int(time.time()) % 100000 + 1000
+
+    with tempfile.TemporaryDirectory(prefix="steward-status-e2e-") as tmp:
+        config = Config(
+            version=1,
+            server=ServerConfig(state_dir=f"{tmp}/state"),
+            storage=StorageConfig(sqlite_path=f"{tmp}/state/state.db"),
+            providers=(provider_cfg,),
+            agent=AgentConfig(
+                image="img@sha256:" + "a" * 64,
+                sandbox="process",
+                container_uid=10001,
+                container_gid=10001,
+            ),
+            egress_proxy=EgressProxyConfig(
+                socket_path=f"{tmp}/egress.sock",
+                model_upstream_url="https://api.openai.com",
+                model_upstream_token="placeholder",
+            ),
+            retro=RetroConfig(enabled=False, target_repo="", interval_days=7),
+            repos=(
+                RepoConfig(url=status_url, provider="e2e", language="", mode="draft-pr", is_status_repo=True),
+                RepoConfig(url=target_url, provider="e2e", language="", mode="observe", status_report=alias),
+            ),
+            status_reports=(
+                StatusReportConfig(alias=alias, provider="e2e", repo=status_url, min_interval_seconds=0),
+            ),
+        )
+        store = SqliteStore(config.storage.sqlite_path)
+        store.migrate()
+        daemon = StewardDaemon(
+            config,
+            store=store,
+            providers={"e2e": provider},
+            publisher_factory=lambda **kwargs: Publisher(**kwargs, podman_bin="podman"),
+        )
+
+        def add_needy(number: int) -> Ticket:
+            ticket = Ticket(
+                work_key=f"issue:{target_key}:{number}",
+                provider="e2e",
+                repo_key=target_key,
+                kind="issue",
+                number=number,
+                status="needs_human",
+                needs_human_reason="e2e needs human",
+                payload={"repo_url": target_url},
+            )
+            return store.insert_ticket(ticket)
+
+        def issues_all() -> list:
+            return provider.list_open_issues(status_ref, state="all")
+
+        def overviews() -> list:
+            return [
+                i for i in issues_all()
+                if i.author == provider.check_auth().login
+                and not i.is_pull_request
+                and f"steward:status-report alias={alias} " in (i.body or "")
+            ]
+
+        def tracks(token_marker: str) -> list:
+            return [i for i in issues_all() if token_marker in (i.body or "")]
+
+        try:
+            # 1. First pass creates one overview issue and one tracking issue.
+            first = add_needy(base_number)
+            daemon._run_status_reports(ScanResult(), RunSummary())
+            overview = overviews()
+            assert len(overview) == 1, overview
+            assert "seq=1" in overview[0].body
+            body_after_first = overview[0].body
+            first_token = hashlib.sha256(first.work_key.encode("utf-8")).hexdigest()[:16]
+            first_tracks = tracks(f"steward:status-track ticket={first_token} alias={alias}")
+            assert len(first_tracks) == 1, first_tracks
+            assert first_tracks[0].title.startswith("[needs human]")
+            assert first_tracks[0].state in {"open", "opened"}
+
+            # 2. Idle pass: no rewrite, no new issue.
+            count_before = len(issues_all())
+            daemon._run_status_reports(ScanResult(), RunSummary())
+            assert len(issues_all()) == count_before
+            assert overviews()[0].body == body_after_first
+
+            # 3. State change rewrites the same overview issue (seq=2).
+            second = add_needy(base_number + 1)
+            daemon._run_status_reports(ScanResult(), RunSummary())
+            overview = overviews()
+            assert len(overview) == 1
+            assert "seq=2" in overview[0].body
+            second_token = hashlib.sha256(second.work_key.encode("utf-8")).hexdigest()[:16]
+            assert len(tracks(f"steward:status-track ticket={second_token} alias={alias}")) == 1
+
+            # 4. Reset makes a ticket non-current: the tracking issue closes.
+            store.next_reset_generation(target_key, "issue", str(base_number))
+            daemon._run_status_reports(ScanResult(), RunSummary())
+            closed = provider.get_issue(status_ref, first_tracks[0].number)
+            assert closed.state in {"closed"}, closed.state
+            row = store.get_status_track_state(first.work_key, alias)
+            assert row is not None and row["state"] == "closed", row
+
+            # 5. A human-closed tracking issue is not reopened while the ticket
+            # still needs a human.
+            provider.close_issue(status_ref, first_tracks[0].number)
+            store.next_reset_generation(target_key, "issue", str(base_number))  # second reset -> current again
+            third = add_needy(base_number + 2)
+            daemon._run_status_reports(ScanResult(), RunSummary())
+            third_token = hashlib.sha256(third.work_key.encode("utf-8")).hexdigest()[:16]
+            third_tracks = tracks(f"steward:status-track ticket={third_token} alias={alias}")
+            assert len(third_tracks) == 1
+            provider.close_issue(status_ref, third_tracks[0].number)
+            before_human = len(issues_all())
+            daemon._run_status_reports(ScanResult(), RunSummary())
+            assert len(issues_all()) == before_human
+            row = store.get_status_track_state(third.work_key, alias)
+            assert row is not None and row["state"] == "closed_by_human", row
+            before_repeat = len(issues_all())
+            daemon._run_status_reports(ScanResult(), RunSummary())
+            assert len(issues_all()) == before_repeat
+            assert len(tracks(f"steward:status-track ticket={third_token} alias={alias}")) == 1
+
+            # 6. Crash between create and commit: recovery adopts the existing issue.
+            fourth = add_needy(base_number + 3)
+            fourth_token = hashlib.sha256(fourth.work_key.encode("utf-8")).hexdigest()[:16]
+            fourth_marker = f"<!-- steward:status-track ticket={fourth_token} alias={alias} seq=1 -->"
+            pre_created = provider.create_issue(
+                status_ref, title="[needs human] precreated", body=f"precreated\n\n{fourth_marker}\n"
+            )
+            store.insert_ticket(
+                Ticket(
+                    work_key=f"status-track:{status_key}:{alias}:{fourth_token}:open:s1",
+                    provider="e2e",
+                    repo_key=status_key,
+                    kind="status-track",
+                    status="retry_wait",
+                    next_retry_at="2000-01-01T00:00:00.000000Z",
+                    payload={
+                        "alias": alias,
+                        "status_repo_key": status_key,
+                        "ticket_work_key": fourth.work_key,
+                        "token": fourth_token,
+                        "operation": "open",
+                        "seq": 1,
+                        "issue_number": None,
+                        "title": "[needs human] precreated",
+                        "body": "precreated",
+                        "claimed_at": time.time(),
+                    },
+                )
+            )
+            daemon._run_status_reports(ScanResult(), RunSummary())
+            adopted = tracks(f"steward:status-track ticket={fourth_token} alias={alias}")
+            assert [i.number for i in adopted] == [pre_created.number], adopted
+            row = store.get_status_track_state(fourth.work_key, alias)
+            assert row is not None and row["state"] == "open" and row["issue_number"] == pre_created.number
+
+            # 7. A needs_human status-report ticket blocks further overview writes.
+            fp, _body, _data = build_alias_report(config, store, alias)
+            blocked = store.claim_status_report(
+                alias=alias, status_repo_key=status_key, provider="e2e", fingerprint=fp, snapshot=_body
+            )
+            assert blocked is not None
+            fetched = store.get(blocked.work_key)
+            assert fetched is not None
+            store.update_cas(replace(fetched, status="needs_human"), "running")
+            add_needy(base_number + 4)
+            overview_before = overviews()[0].body
+            daemon._run_status_reports(ScanResult(), RunSummary())
+            assert overviews()[0].body == overview_before
+            # Reset the blocking ticket so the overview can move again.
+            store.next_reset_generation(status_key, "status-report", blocked.work_key)
+            daemon._run_status_reports(ScanResult(), RunSummary())
+            assert overviews()[0].body != overview_before
+
+            return {
+                "provider": "gitea",
+                "alias": alias,
+                "overview_issue": overviews()[0].number,
+                "recovered_issue": pre_created.number,
+                "checks": "pass",
+            }
+        finally:
+            store.close()

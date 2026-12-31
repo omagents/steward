@@ -114,9 +114,16 @@ case "${create_repo_status}" in 201) ;; 409) echo "repository already exists" >&
 curl -fsS "${admin_auth[@]}" -X PUT "${URL}/api/v1/repos/${ADMIN_USER}/${REPO_NAME}/collaborators/${WRITER_USER}" \
   -H 'Content-Type: application/json' -d '{"permission":"write"}' >/dev/null
 
+echo "==> private status repository (report sink)" >&2
+STATUS_REPO_NAME="steward-e2e-status"
+create_status_repo=$(curl -sS -o /dev/null -w '%{http_code}' "${admin_auth[@]}" -X POST "${URL}/api/v1/user/repos" -H 'Content-Type: application/json' \
+  -d "{\"name\":\"${STATUS_REPO_NAME}\",\"private\":true,\"auto_init\":true,\"default_branch\":\"main\"}" || true)
+case "${create_status_repo}" in 201) ;; 409) echo "status repository already exists" >&2 ;; *) echo "creating status repository failed (HTTP ${create_status_repo})" >&2; exit 1 ;; esac
+
 cat <<EOF
 STEWARD_E2E_GITEA_URL=${URL}
 STEWARD_E2E_GITEA_REPO=${ADMIN_USER}/${REPO_NAME}
+STEWARD_E2E_GITEA_STATUS_REPO=${ADMIN_USER}/${STATUS_REPO_NAME}
 STEWARD_E2E_GITEA_TOKEN=${ADMIN_TOKEN}
 STEWARD_E2E_GITEA_WRITER_TOKEN=${WRITER_TOKEN}
 EOF

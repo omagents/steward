@@ -1981,6 +1981,8 @@ class Publisher:
                     status_repo_key=self.repo.key,
                     state="open",
                     issue_number=int(issue_number),
+                    token=token,
+                    sequence=seq,
                 )
                 return PublishResult(PublishOutcome.done, "tracking issue open", number=int(issue_number))
             if operation == "close":
@@ -2008,6 +2010,9 @@ class Publisher:
                     status_repo_key=self.repo.key,
                     state="closed",
                     close_reason=reason,
+                    issue_number=number,
+                    token=token,
+                    sequence=seq,
                 )
                 return PublishResult(PublishOutcome.done, "tracking issue closed", number=number)
             return PublishResult(PublishOutcome.needs_human, "unknown status-track operation")

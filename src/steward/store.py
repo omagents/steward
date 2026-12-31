@@ -1454,6 +1454,8 @@ class Store:
         state: str,
         issue_number: int | None = None,
         close_reason: str | None = None,
+        token: str = "",
+        sequence: int = 0,
     ) -> None:
         self._require_ready()
         now = utcnow()
@@ -1461,19 +1463,44 @@ class Store:
             if state == "open":
                 conn.execute(
                     text(
-                        "UPDATE status_track_state SET state = 'open', issue_number = :num, "
-                        "status_repo_key = :repo, opened_at = :at, closed_at = NULL, close_reason = NULL "
-                        "WHERE ticket_work_key = :twk AND alias = :alias"
+                        "INSERT INTO status_track_state (ticket_work_key, alias, status_repo_key, token, "
+                        "sequence, issue_number, state, opened_at) VALUES (:twk, :alias, :repo, :token, "
+                        ":seq, :num, 'open', :at) "
+                        "ON CONFLICT (ticket_work_key, alias) DO UPDATE SET status_repo_key = :repo, "
+                        "token = CASE WHEN status_track_state.token = '' THEN :token ELSE status_track_state.token END, "
+                        "sequence = CASE WHEN status_track_state.sequence < :seq THEN :seq ELSE status_track_state.sequence END, "
+                        "issue_number = :num, state = 'open', opened_at = :at, closed_at = NULL, close_reason = NULL"
                     ),
-                    {"num": issue_number, "repo": status_repo_key, "at": now, "twk": ticket_work_key, "alias": alias},
+                    {
+                        "num": issue_number,
+                        "repo": status_repo_key,
+                        "at": now,
+                        "twk": ticket_work_key,
+                        "alias": alias,
+                        "token": token,
+                        "seq": sequence,
+                    },
                 )
             else:
                 conn.execute(
                     text(
-                        "UPDATE status_track_state SET state = :state, close_reason = :reason, closed_at = :at "
-                        "WHERE ticket_work_key = :twk AND alias = :alias"
+                        "INSERT INTO status_track_state (ticket_work_key, alias, status_repo_key, token, "
+                        "sequence, issue_number, state, close_reason, closed_at) "
+                        "VALUES (:twk, :alias, :repo, :token, :seq, :num, :state, :reason, :at) "
+                        "ON CONFLICT (ticket_work_key, alias) DO UPDATE SET state = :state, "
+                        "close_reason = :reason, closed_at = :at"
                     ),
-                    {"state": state, "reason": close_reason, "at": now, "twk": ticket_work_key, "alias": alias},
+                    {
+                        "state": state,
+                        "reason": close_reason,
+                        "at": now,
+                        "twk": ticket_work_key,
+                        "alias": alias,
+                        "repo": status_repo_key,
+                        "token": token,
+                        "seq": sequence,
+                        "num": issue_number,
+                    },
                 )
             conn.execute(
                 text("UPDATE tickets SET status = 'done', updated_at = :at WHERE work_key = :wk"),
