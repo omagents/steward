@@ -142,3 +142,24 @@ steward doctor --config config/steward.yaml
 - `pytest -q` 中对抗套件 `tests/test_adversarial.py` 全绿，无真实 provider 写操作。
 - 真实 podman 集成测试通过：`--network=none`、只读提取容器 C2、无 host hook/fsmonitor 执行、无 secrets 泄漏。
 - 若任一对抗测试或 doctor 检查失败：**禁止将仓库切换为 `draft-pr`**；保持 `observe` 或修复后重跑。需要紧急回滚时，将仓库改回 `mode: observe` 并重启 daemon；observe 只做 API 读取，不克隆仓库、不运行 Pi/patchbot/ddslop；必要时停止 daemon 后再用显式人工流程处理已生成 ticket。
+
+## 9. 软件门禁与只读证据（v0.3.0，2026-12-31）
+
+以下项目已在本仓库的发布验收中真实执行并记录（见 `docs/runbooks/release.md`）：
+
+- `pytest -q`（SQLite `361 passed, 4 skipped`；PostgreSQL 16 `365 passed`），含 `tests/test_adversarial.py` 对抗套件，无真实 provider 写操作。
+- 真实 rootless Podman 集成测试：`STEWARD_RUN_SANDBOX_TESTS=1 pytest tests/integration -q` → `1 passed`（使用由 `containers/Containerfile` 构建的交付镜像，digest 记录在 `release.md`）。
+- 交付镜像本机 `doctor`：对真实 `openstor/openstor` 的 `observe` 配置运行 `validate-config`、`db migrate`（schema version 4）、`doctor` 与 `scan --once --kind issue`：
+  - `provider github: authenticated as <bot account>`
+  - `repo github:github.com/openstor/openstor: probe completed`（`check-runs`/capabilities 探测无 error）
+  - `Pi CLI flags verified inside pinned image`
+  - `model proxy smoke check passed`
+  - `scan` 返回 `{"items": [], "errors": []}`，observe 路径零写入（临时 state 目录随后删除）。
+- 发布流水线 CI 8/8 通过：pytest 3.12/3.13（PostgreSQL）、镜像构建与双角色冒烟、真实 podman 沙箱、Gitea 1.22.6 真实 provider + 状态报告（含 webhook loopback sink）、GitLab CE 17.5.2 + shell runner、GitHub 测试仓库、kind Helm chart E2E。
+
+仍然需要**部署机 + 真实模型密钥 + 仓库所有者授权**才能完成的部分（本仓库环境没有模型 API 密钥，也不能代替仓库所有者执行外部可见写入）：
+
+1. 将 `openstor/openstor` 等仓库从 `observe` 切到 `draft-pr`，配置真实模型 API key 与 GitHub 凭据；
+2. 在真实 issue 上贴 `steward:reply` / `steward:ready`，观察一次完整 issue → Draft PR → GitHub Actions → Ready → review 流程，并人工合并；
+3. 制造一次 CI 失败，验证有界修复循环（≤3 次）；
+4. 记录第 5 节度量并完成试点 go/no-go 勾选。
