@@ -26,6 +26,7 @@ Steward는 자체 호스팅 멀티 리포지토리 유지보수 에이전트입�
 - openstor 파일럿: `docs/runbooks/pilot-openstor.md`
 - drycc 전제 조건과 로컬 배포: `docs/runbooks/drycc-local.md`
 - Retro / 자체 개선: `docs/runbooks/retro-and-evolution.md`
+- 릴리스 수용 및 게시 절차: `docs/runbooks/release.md`
 
 ## 배포
 
@@ -39,7 +40,7 @@ Steward는 **하나의 컨테이너 이미지** `ghcr.io/omagents/steward`로 �
 
 ### 2. 이미지
 
-`ghcr.io/omagents/steward`: `:canary`는 `main`을 추적하며 push마다 공개됩니다(첫 릴리스 `v0.1.0` 공개됨). 릴리스(git tag `v*`)에서는 `:<version>`과 `:latest`, 그리고 chart `ghcr.io/omagents/charts/steward:<version>`이 공개되며, chart는 릴리스 시에만 빌드됩니다. 프로덕션에서는 `agent.image`(worker 이미지, daemon과 동일한 아티팩트)를 digest로 고정합니다: `ghcr.io/omagents/steward@sha256:...`.
+`ghcr.io/omagents/steward`: `:canary`는 `main`을 추적하며 push마다 공개됩니다(최신 릴리스 `v0.2.0` 공개됨). 릴리스(git tag `v*`)에서는 `:<version>`과 `:latest`, 그리고 chart `ghcr.io/omagents/charts/steward:<version>`이 공개되며, chart는 릴리스 시에만 빌드됩니다. 프로덕션에서는 `agent.image`(worker 이미지, daemon과 동일한 아티팩트)를 digest로 고정합니다: `ghcr.io/omagents/steward@sha256:...`.
 
 ### 3. 원라인 설치 스크립트 (docker compose)
 
@@ -221,7 +222,7 @@ repos:
 
 ## 상태
 
-MVP 런타임은 이 저장소에 구현되어 있으며 push마다 CI로 검증됩니다. Python 3.12와 3.13에서 PostgreSQL을 사용하는 단위/계약 테스트, 배포 이미지를 사용한 실제 rootless-podman 샌드박스 테스트, 일회용 Gitea 1.22.6 및 GitLab CE 17.5.2에 대한 실제 공급자 E2E, kind 기반 Helm chart E2E입니다. 배포는 Helm chart 또는 docker compose의**만** 지원됩니다(systemd unit은 없으며 `pip install`은 개발자 워크플로입니다). 프로덕션 `draft-pr` 쓰기는 여전히 적대적 수용 테스트 스위트와 파일럿 go/no-go 체크리스트(`docs/runbooks/pilot-openstor.md`)를 통과해야 합니다. 첫 릴리스 `v0.1.0`이 공개되었습니다. `:latest`가 최신 릴리스이며 `:canary`는 `main`을 추적합니다.
+MVP 런타임은 이 저장소에 구현되어 있으며 push마다 CI로 검증됩니다. Python 3.12와 3.13에서 PostgreSQL을 사용하는 단위/계약 테스트, 배포 이미지를 사용한 실제 rootless-podman 샌드박스 테스트, 일회용 Gitea 1.22.6 및 GitLab CE 17.5.2에 대한 실제 공급자 E2E, kind 기반 Helm chart E2E입니다. 배포는 Helm chart 또는 docker compose의**만** 지원됩니다(systemd unit은 없으며 `pip install`은 개발자 워크플로입니다). 프로덕션 `draft-pr` 쓰기는 여전히 적대적 수용 테스트 스위트와 파일럿 go/no-go 체크리스트(`docs/runbooks/pilot-openstor.md`)를 통과해야 합니다. 최신 공개 릴리스는 `v0.2.0`입니다(첫 릴리스는 `v0.1.0`). `:latest`는 릴리스를 따르고 `:canary`는 `main`을 추적합니다.
 
 ## 라이선스
 

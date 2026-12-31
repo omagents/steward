@@ -26,6 +26,7 @@ Steward 是自托管的多仓库维护 Agent：在一台机器上部署，配置
 - openstor 试点：`docs/runbooks/pilot-openstor.md`
 - drycc 前置条件与本地部署：`docs/runbooks/drycc-local.md`
 - Retro / 自改进：`docs/runbooks/retro-and-evolution.md`
+- 发布验收与发布流程：`docs/runbooks/release.md`
 
 ## 部署
 
@@ -39,7 +40,7 @@ Steward 以**单一容器镜像** `ghcr.io/omagents/steward` 交付，同时承�
 
 ### 2. 镜像
 
-`ghcr.io/omagents/steward`：`:canary` 跟踪 `main`，每次推送都会发布（首个版本 `v0.1.0` 已发布）；发布（git tag `v*`）会发布 `:<version>` 和 `:latest`，以及 chart `ghcr.io/omagents/charts/steward:<version>`，chart 仅在发布时构建。生产环境请把 `agent.image`（worker 镜像，与 daemon 是同一制品）按 digest 固定：`ghcr.io/omagents/steward@sha256:...`。
+`ghcr.io/omagents/steward`：`:canary` 跟踪 `main`，每次推送都会发布（最新版本 `v0.2.0` 已发布）；发布（git tag `v*`）会发布 `:<version>` 和 `:latest`，以及 chart `ghcr.io/omagents/charts/steward:<version>`，chart 仅在发布时构建。生产环境请把 `agent.image`（worker 镜像，与 daemon 是同一制品）按 digest 固定：`ghcr.io/omagents/steward@sha256:...`。
 
 ### 3. 一行安装器（docker compose）
 
@@ -221,7 +222,7 @@ repos:
 
 ## 状态
 
-MVP 运行时已在本仓库实现，并由 CI 在每次推送时验证：Python 3.12 与 3.13 上带 PostgreSQL 的单元/契约测试、使用交付镜像的真实 rootless-podman 沙箱测试、针对一次性 Gitea 1.22.6 和 GitLab CE 17.5.2 的真实 provider E2E，以及基于 kind 的 Helm chart E2E。部署**仅**支持 Helm chart 或 docker compose（没有 systemd unit；`pip install` 只是开发者工作流）。生产环境的 `draft-pr` 写入仍需通过对抗验收测试套件与试点 go/no-go 清单（`docs/runbooks/pilot-openstor.md`）。`v0.1.0` 是首个已发布版本；`:latest` 为最新发布，`:canary` 跟踪 `main`。
+MVP 运行时已在本仓库实现，并由 CI 在每次推送时验证：Python 3.12 与 3.13 上带 PostgreSQL 的单元/契约测试、使用交付镜像的真实 rootless-podman 沙箱测试、针对一次性 Gitea 1.22.6 和 GitLab CE 17.5.2 的真实 provider E2E，以及基于 kind 的 Helm chart E2E。部署**仅**支持 Helm chart 或 docker compose（没有 systemd unit；`pip install` 只是开发者工作流）。生产环境的 `draft-pr` 写入仍需通过对抗验收测试套件与试点 go/no-go 清单（`docs/runbooks/pilot-openstor.md`）。`v0.2.0` 是最新已发布版本（`v0.1.0` 为首个版本）；`:latest` 跟随发布，`:canary` 跟踪 `main`。
 
 ## 许可证
 

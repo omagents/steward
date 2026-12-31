@@ -117,6 +117,7 @@ steward/
 │   └── runbooks/
 │       ├── deployment.md
 │       ├── onboarding-repo.md
+│       ├── release.md
 │       ├── pilot-openstor.md
 │       ├── drycc-local.md
 │       ├── retro-and-evolution.md

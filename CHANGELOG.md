@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-31
+
+### Added
+
 - Status report Phase 0 (spec 2026-12-31 §9): `status_reports` configuration with fail-closed validation, `RepoConfig.is_status_repo` and status-repository exclusion from scanners, daemon loops and doctor probes, Migration 3 (`repo_scan_state`, `status_report_state`, `status_track_state`, `tickets.needs_human_reason`), `ScanResult.errors_by_repo`, the currency predicate `ticket_is_current`, the change-detection fingerprint, the overview renderer (untrusted-text redaction pipeline, Markdown/HTML escaping, body budget, links built from configured URLs) and the read-only `steward status` command. No provider writes in this phase.
 - Status report Phases 1–2 (spec 2026-12-31 §5–§8): the status pass at the end of a full `steward run` cycle creates or rewrites one overview issue per alias in its dedicated status repository and opens one tracking issue per item that needs a human; tracking issues close when the item no longer needs a human and stay closed after a human closes them. Monotonic per-alias and per-target write sequences, fingerprint-based change detection, `min_interval_seconds` deferral, marker-bound recovery, alias-retarget resets, `steward status` retired/orphaned issue listing, `steward doctor` overview state, `steward ticket reset` logical-target guard for status tickets, and `is_pull_request` on `Issue`. New provider methods `create_issue`, `update_issue_body`, `close_issue` and `list_open_issues(state=)` for GitHub, Gitea and GitLab. Reports are outbound only: Steward never reads comments back. The Gitea live-provider E2E job now also runs the status pass against a disposable private status repository (`tests/e2e/live_provider_smoke.py::run_gitea_status_report`).
 
