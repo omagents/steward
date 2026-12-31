@@ -40,7 +40,7 @@ Steward, güvenilir daemon (Python 3.12 + steward + rootless Podman + Git, uid 1
 
 ### 2. İmaj
 
-`ghcr.io/omagents/steward`: `:canary` `main` dalını izler ve her push'ta yayımlanır (en son sürüm `v0.2.0` yayımlandı). Bir sürüm (git etiketi `v*`) `:<version>` ve `:latest` imajlarını ve `ghcr.io/omagents/charts/steward:<version>` chart'ını yayımlar; chart yalnızca sürümde oluşturulur. Üretimde `agent.image` (worker imajı; daemon ile aynı artefakt) digest ile sabitlenir: `ghcr.io/omagents/steward@sha256:...`.
+`ghcr.io/omagents/steward`: `:canary` `main` dalını izler ve her push'ta yayımlanır (en son sürüm `v0.3.0` yayımlandı). Bir sürüm (git etiketi `v*`) `:<version>` ve `:latest` imajlarını ve `ghcr.io/omagents/charts/steward:<version>` chart'ını yayımlar; chart yalnızca sürümde oluşturulur. Üretimde `agent.image` (worker imajı; daemon ile aynı artefakt) digest ile sabitlenir: `ghcr.io/omagents/steward@sha256:...`.
 
 ### 3. Tek satır kurulum (docker compose)
 
@@ -204,6 +204,10 @@ status_reports:
     repo: https://github.com/drycc/steward-status
     issue_title: Steward status     # default
     min_interval_seconds: 300       # minimum seconds between overview rewrites
+    # webhook:                      # optional chat sink; absent = disabled
+    #   url: env:STEWARD_STATUS_WEBHOOK_URL   # secret reference; https for non-loopback hosts, no redirects
+    #   format: slack               # slack (default) | json
+    #   events: [overview, track_open, track_close]   # default: all three
 
 repos:
   - url: https://github.com/drycc/steward-status
@@ -219,10 +223,11 @@ repos:
 - Durum deposu izin listesinde yer alan bir `draft-pr` deposu olmalıdır. Worker güvenlik gereksinimlerinden (`required_checks`, `agent.sandbox: podman`) muaftır ve bakım ayarlarını (`review`, `janitor`, `security.ecosystem`, `dependency_review`) taşıyamaz.
 - Hedef kitle politikası: durum deposunun okunabilirliği, rapor gönderen her deponun okunabilirliğinden daha geniş olamaz. Raporlar depo adlarını, ticket türlerini ve durumlarını, bağlantıları ve temizlenmiş başlık ve nedenleri içerir; asla gizli bilgi içermez.
 - Davranış: genel bakış yalnızca raporlanabilir durum değiştiğinde ve `min_interval_seconds` başına en fazla bir kez yeniden yazılır. İzleme issue'sunun başlığı `[needs human] ...` şeklindedir; öğe artık insan gerektirmediğinde kapanır ve bir insan kapattıktan sonra yeniden açılmaz. `steward status [--alias <name>] [--json]` raporu salt okunur olarak gösterir; `steward doctor` her takma adı genel bakış issue durumuyla listeler.
+- İsteğe bağlı sohbet webhook'u: `status_reports.<alias>.webhook`, her durum değişikliğinde (`overview`, `track_open`, `track_close`) Slack uyumlu (varsayılan `format: slack`) veya genel JSON uç noktasına tek bir mesaj gönderir. Olaylar en fazla bir kez iletilir ve bir insanın kapattığı issue için gönderilmez; yük yalnızca depo anahtarlarını, sayıları, bağlantıları ve kapanış nedenlerini içerir — issue başlıkları veya ticket nedenleri asla. URL bir gizli değer sayılır (`env:`/`file:` önerilir; loopback dışı HTTPS, yönlendirme izlenmez, 10 sn zaman aşımı) ve yalnızca daemon onu çağırır. Aynı hedef kitle politikası sohbet kanalı için de geçerlidir.
 
 ## Durum
 
-MVP çalışma zamanı bu depoda uygulanmıştır ve her push'ta CI ile doğrulanır: Python 3.12 ve 3.13 üzerinde PostgreSQL ile birim/sözleşme testleri, dağıtım imajıyla gerçek bir rootless-podman sandbox testi, tek kullanımlık Gitea 1.22.6 ve GitLab CE 17.5.2 üzerinde gerçek sağlayıcı E2E'si ve kind tabanlı bir Helm chart E2E'si. Dağıtım **yalnızca** Helm chart veya docker compose aracılığıyla desteklenir (systemd unit yoktur; `pip install` bir geliştirici iş akışıdır). Üretim `draft-pr` yazmaları hâlâ saldırgan kabul test paketini ve pilot go/no-go kontrol listesini (`docs/runbooks/pilot-openstor.md`) geçmek zorundadır. En son yayımlanan sürüm `v0.2.0`'dır (ilk sürüm `v0.1.0`); `:latest` sürümleri izler ve `:canary` `main` dalını izler.
+MVP çalışma zamanı bu depoda uygulanmıştır ve her push'ta CI ile doğrulanır: Python 3.12 ve 3.13 üzerinde PostgreSQL ile birim/sözleşme testleri, dağıtım imajıyla gerçek bir rootless-podman sandbox testi, tek kullanımlık Gitea 1.22.6 ve GitLab CE 17.5.2 üzerinde gerçek sağlayıcı E2E'si ve kind tabanlı bir Helm chart E2E'si. Dağıtım **yalnızca** Helm chart veya docker compose aracılığıyla desteklenir (systemd unit yoktur; `pip install` bir geliştirici iş akışıdır). Üretim `draft-pr` yazmaları hâlâ saldırgan kabul test paketini ve pilot go/no-go kontrol listesini (`docs/runbooks/pilot-openstor.md`) geçmek zorundadır. En son yayımlanan sürüm `v0.3.0`'dır (ilk sürüm `v0.1.0`); `:latest` sürümleri izler ve `:canary` `main` dalını izler.
 
 ## Lisans
 

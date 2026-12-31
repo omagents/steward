@@ -99,6 +99,10 @@ dependency_bots:
 #     repo: https://github.com/drycc/steward-status
 #     issue_title: Steward status     # default
 #     min_interval_seconds: 300       # minimum seconds between overview rewrites
+#     webhook:                        # optional chat sink; absent = disabled
+#       url: env:STEWARD_STATUS_WEBHOOK_URL   # secret reference; https for non-loopback hosts, no redirects followed
+#       format: slack                 # slack (default, Slack-compatible {"text": ...}) or json
+#       events: [overview, track_open, track_close]   # default: all three
 
 repos:
   - url: https://github.com/openstor/openstor

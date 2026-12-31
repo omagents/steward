@@ -1,8 +1,8 @@
 # Steward Design Spec
 
 **Date:** 2026-12-27
-**Revision:** 35
-**Supersedes:** Revision 34
+**Revision:** 36
+**Supersedes:** Revision 35
 
 ## 1. Goal and non-goals
 
@@ -56,6 +56,8 @@ These invariants take precedence over every workflow description:
 **Revision 33 — Packaging and deployment model (option B).** Steward is delivered as **one container image**, `ghcr.io/omagents/steward`, that serves both roles: the trusted daemon (Python 3.12 + steward + rootless Podman + Git, uid 10001) and the untrusted worker (Node + Pi + Git + `socat` + the egress forwarder, which is the image's default entrypoint). The daemon runs inside its own container and launches untrusted workers with **nested rootless Podman inside the daemon container** (option B); worker container storage lives under `/var/lib/steward` (`XDG_DATA_HOME`). Distribution is the Helm chart `charts/steward` (published on release as an OCI artifact, `ghcr.io/omagents/charts/steward:<version>`) and `deploy/compose/docker-compose.yaml` only. The systemd unit and pip-install-as-deployment are retired; pip remains a developer workflow. The twelve safety invariants in §2 are unchanged — see "Invariants under option B" below.
 
 **Revision 35 — Status report Phases 1–2 implemented (no design change).** The outbound status report defined in `docs/specs/2026-12-31-status-report-design.md` is now implemented through Phase 2: configuration and status-repository role, the status pass at the end of a full `run_once` cycle (overview issue rewritten in place, one tracking issue per needs-human item, human-close detection), `status-report` and `status-track` write validation, provider issue write methods, and observability in `steward status`, `steward doctor` and `steward ticket reset`. Safety invariants §2 are unchanged: status repositories are never scanned, never run workers, and are writable only by the two new validated operations; reports are outbound only and contain no secrets.
+
+**Revision 36 — Status report webhook sink (status-report spec Revision 8).** An alias in `status_reports` may declare an optional `webhook` (`url` as a secret reference, `format: slack|json`, `events` subset of `overview`, `track_open`, `track_close`). The daemon posts one message per state-derived event at most once (Migration 4 `status_webhook_events`), from operator-trusted identifiers only, through the outbound sanitization pipeline with the webhook URL treated as a secret. Egress decision: daemon-side POST to the exact configured URL only, https for non-loopback hosts, no redirects followed, 10 s timeout, capped response body; workers gain no network route, proxy token or secret. Validation gains the `status-webhook` operation. Safety invariants §2 are unchanged.
 
 ```
 steward daemon (delivery image ghcr.io/omagents/steward, uid 10001, nested rootless podman)

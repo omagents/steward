@@ -46,6 +46,8 @@ class ValidationContext:
     expected_head_sha: str | None = None
     now: float | None = None
     extra_secrets: Sequence[str] = ()
+    status_alias: str | None = None
+    status_event: str | None = None
 
     @classmethod
     def from_mapping(cls, value: Mapping[str, Any]) -> "ValidationContext":
@@ -216,6 +218,10 @@ def _all_secrets(context: ValidationContext) -> set[str]:
         storage = getattr(cfg, "storage", None)
         if storage is not None and getattr(storage, "postgres_dsn", None):
             values.add(str(storage.postgres_dsn))
+        for entry in getattr(cfg, "status_reports", ()) or ():
+            webhook = getattr(entry, "webhook", None)
+            if webhook is not None and getattr(webhook, "url", None):
+                values.add(str(webhook.url))
     return {value for value in values if value}
 
 
@@ -609,6 +615,19 @@ def validate_write(context: ValidationContext | Mapping[str, Any]) -> Validation
                     or marker not in (tracked.body or "")
                 ):
                     reasons.append("tracking issue ownership check failed")
+    elif operation == "status-webhook":
+        alias = ctx.status_alias
+        status_cfg = ctx.config.status_report(alias) if ctx.config is not None and isinstance(alias, str) else None
+        if status_cfg is None:
+            reasons.append("unknown status report alias")
+        elif getattr(status_cfg, "webhook", None) is None:
+            reasons.append("status report alias has no webhook configured")
+        elif ctx.status_event not in status_cfg.webhook.events:
+            reasons.append("status webhook event is not enabled for this alias")
+        if not getattr(repo, "is_status_repo", False):
+            reasons.append("target repository is not a status repository")
+        if getattr(repo, "mode", None) != "draft-pr":
+            reasons.append("status repository must be in draft-pr mode")
     elif operation == "retro":
         if ctx.patch is not None:
             reasons.extend(

@@ -40,7 +40,7 @@ Steward 以**单一容器镜像** `ghcr.io/omagents/steward` 交付，同时承�
 
 ### 2. 镜像
 
-`ghcr.io/omagents/steward`：`:canary` 跟踪 `main`，每次推送都会发布（最新版本 `v0.2.0` 已发布）；发布（git tag `v*`）会发布 `:<version>` 和 `:latest`，以及 chart `ghcr.io/omagents/charts/steward:<version>`，chart 仅在发布时构建。生产环境请把 `agent.image`（worker 镜像，与 daemon 是同一制品）按 digest 固定：`ghcr.io/omagents/steward@sha256:...`。
+`ghcr.io/omagents/steward`：`:canary` 跟踪 `main`，每次推送都会发布（最新版本 `v0.3.0` 已发布）；发布（git tag `v*`）会发布 `:<version>` 和 `:latest`，以及 chart `ghcr.io/omagents/charts/steward:<version>`，chart 仅在发布时构建。生产环境请把 `agent.image`（worker 镜像，与 daemon 是同一制品）按 digest 固定：`ghcr.io/omagents/steward@sha256:...`。
 
 ### 3. 一行安装器（docker compose）
 
@@ -204,6 +204,10 @@ status_reports:
     repo: https://github.com/drycc/steward-status
     issue_title: Steward status     # default
     min_interval_seconds: 300       # minimum seconds between overview rewrites
+    # webhook:                      # optional chat sink; absent = disabled
+    #   url: env:STEWARD_STATUS_WEBHOOK_URL   # secret reference; https for non-loopback hosts, no redirects
+    #   format: slack               # slack (default) | json
+    #   events: [overview, track_open, track_close]   # default: all three
 
 repos:
   - url: https://github.com/drycc/steward-status
@@ -219,10 +223,11 @@ repos:
 - 状态仓库必须是白名单中的 `draft-pr` 仓库。它不受 worker 安全要求（`required_checks`、`agent.sandbox: podman`）约束，且不得带有维护类设置（`review`、`janitor`、`security.ecosystem`、`dependency_review`）。
 - 受众策略：状态仓库的可见范围必须不比任何向其报告的仓库更宽。报告包含仓库名、ticket 类型与状态、链接，以及经过净化的标题和原因——绝不含密钥。
 - 行为：仅当可报告状态发生变化时才重写概览，且每 `min_interval_seconds` 至多一次。追踪 issue 的标题为 `[needs human] ...`，当条目不再需要人工处理时关闭；被人工关闭后不会重新打开。`steward status [--alias <name>] [--json]` 以只读方式渲染报告；`steward doctor` 列出每个别名及其概览 issue 状态。
+- 可选聊天 webhook：`status_reports.<alias>.webhook` 在每次状态变化（`overview`、`track_open`、`track_close`）时向 Slack 兼容（默认 `format: slack`）或通用 JSON 端点发送一条消息。事件至多发送一次，且人工关闭的 issue 不发送；载荷只包含仓库 key、数量、链接和关闭原因——绝不包含 issue 标题或 ticket 原因。URL 视为密钥（推荐 `env:`/`file:`；非 loopback 必须 HTTPS、不跟随重定向、10 秒超时），只有 daemon 会调用它。聊天频道同样适用受众策略。
 
 ## 状态
 
-MVP 运行时已在本仓库实现，并由 CI 在每次推送时验证：Python 3.12 与 3.13 上带 PostgreSQL 的单元/契约测试、使用交付镜像的真实 rootless-podman 沙箱测试、针对一次性 Gitea 1.22.6 和 GitLab CE 17.5.2 的真实 provider E2E，以及基于 kind 的 Helm chart E2E。部署**仅**支持 Helm chart 或 docker compose（没有 systemd unit；`pip install` 只是开发者工作流）。生产环境的 `draft-pr` 写入仍需通过对抗验收测试套件与试点 go/no-go 清单（`docs/runbooks/pilot-openstor.md`）。`v0.2.0` 是最新已发布版本（`v0.1.0` 为首个版本）；`:latest` 跟随发布，`:canary` 跟踪 `main`。
+MVP 运行时已在本仓库实现，并由 CI 在每次推送时验证：Python 3.12 与 3.13 上带 PostgreSQL 的单元/契约测试、使用交付镜像的真实 rootless-podman 沙箱测试、针对一次性 Gitea 1.22.6 和 GitLab CE 17.5.2 的真实 provider E2E，以及基于 kind 的 Helm chart E2E。部署**仅**支持 Helm chart 或 docker compose（没有 systemd unit；`pip install` 只是开发者工作流）。生产环境的 `draft-pr` 写入仍需通过对抗验收测试套件与试点 go/no-go 清单（`docs/runbooks/pilot-openstor.md`）。`v0.3.0` 是最新已发布版本（`v0.1.0` 为首个版本）；`:latest` 跟随发布，`:canary` 跟踪 `main`。
 
 ## 许可证
 

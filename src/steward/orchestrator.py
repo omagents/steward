@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterator, Mapping
 
 from steward.config import Config, ProviderConfig, RepoConfig
 from steward.config import repo_key_for
@@ -49,7 +49,12 @@ from steward.sandbox import (
     worker_container_name,
 )
 from steward.scan import ScanItem, ScanResult, build_repo_refs, resolve_provider, scan as run_scan
-from steward.status_report import build_alias_report, needs_human_now, sanitize_untrusted
+from steward.status_report import (
+    build_alias_report,
+    build_status_webhook_payload,
+    needs_human_now,
+    sanitize_untrusted,
+)
 from steward.state import (
     PublishOutcome,
     RunSummary,
@@ -1611,7 +1616,7 @@ class StewardDaemon:
         summary.needs_human += 1
 
     def _recover_status_tickets(
-        self, alias: str, status_repo_key: str, publisher: Any
+        self, alias: str, status_repo_key: str, publisher: Any, entry: Any = None
     ) -> None:
         """Resume interrupted/retry-due status tickets for one alias (spec §6.1)."""
         now = time.time()
@@ -1634,6 +1639,8 @@ class StewardDaemon:
                 outcome = str(getattr(result.outcome, "value", result.outcome))
                 if outcome != "done":
                     self.store.update_cas(replace(resumed, status=ticket.status), "running")
+                elif ticket.kind == "status-track" and entry is not None:
+                    self._dispatch_track_webhook(entry, publisher, resumed, result)
 
     def _record_scan_state(
         self, alias: str, scan_result: ScanResult | None, stamp: float
@@ -1652,6 +1659,88 @@ class StewardDaemon:
                 last_ok_at=(prior.get("last_ok_at") or now_iso) if not errors else prior.get("last_ok_at"),
                 last_error="; ".join(errors) if errors else None,
             )
+
+    def _dispatch_status_webhook(
+        self,
+        entry: Any,
+        publisher: Any,
+        event_type: str,
+        event_key: str,
+        payload: dict[str, Any],
+    ) -> None:
+        webhook = getattr(entry, "webhook", None)
+        if webhook is None or event_type not in webhook.events:
+            return
+        alias = entry.alias
+        try:
+            if not self.store.claim_status_webhook_event(
+                alias=alias, event_key=event_key, event_type=event_type
+            ):
+                return
+            publisher.send_status_webhook(
+                alias=alias, event_key=event_key, event_type=event_type, payload=payload
+            )
+        except Exception:
+            try:
+                self.store.finish_status_webhook_event(
+                    alias, event_key, delivered=False, http_status=None, error="dispatch error"
+                )
+            except Exception:
+                pass
+
+    def _dispatch_track_webhook(
+        self,
+        entry: Any,
+        publisher: Any,
+        ticket: Ticket,
+        result: Any,
+        *,
+        data: Mapping[str, Any] | None = None,
+    ) -> None:
+        outcome = str(getattr(result.outcome, "value", result.outcome))
+        if outcome != "done":
+            return
+        payload_data = dict(ticket.payload or {})
+        operation = str(payload_data.get("operation") or "")
+        if operation not in {"open", "close"}:
+            return
+        alias = entry.alias
+        token = str(payload_data.get("token") or "")
+        seq = int(payload_data.get("seq") or 0)
+        event_type = "track_open" if operation == "open" else "track_close"
+        event_key = f"track:{token}:{operation}:s{seq}"
+        work_key = str(payload_data.get("ticket_work_key") or "")
+        row = self.store.get_status_track_state(work_key, alias) or {}
+        issue_number = row.get("issue_number")
+        if issue_number is None and operation == "open":
+            issue_number = getattr(result, "number", None)
+        close_reason = ""
+        if operation == "close":
+            close_reason = str(row.get("close_reason") or payload_data.get("close_reason") or "resolved")
+        state_row = self.store.get_status_report_state(alias) or {}
+        overview_number = state_row.get("overview_issue_number")
+        entry_provider_type = self.config.provider_by_name(entry.provider).type
+        payload = build_status_webhook_payload(
+            event_type,
+            event_key,
+            alias=alias,
+            status_repo_key=self.refs.get(repo_key_for(entry.provider, entry.repo), None).repo_key
+            if False
+            else repo_key_for(entry.provider, entry.repo),
+            provider_type=entry_provider_type,
+            status_repo_url=entry.repo,
+            overview_issue_number=int(overview_number) if overview_number is not None else None,
+            data=data,
+            ticket={
+                "repo_key": payload_data.get("repo_key") or "",
+                "kind": payload_data.get("kind") or "",
+                "work_key": work_key,
+                "issue_number": issue_number,
+                "state": "open" if operation == "open" else "closed",
+                "close_reason": close_reason,
+            },
+        )
+        self._dispatch_status_webhook(entry, publisher, event_type, event_key, payload)
 
     def _tracking_content(self, alias: str, item: dict[str, Any]) -> tuple[str, str]:
         secrets = [
@@ -1721,10 +1810,13 @@ class StewardDaemon:
                 operation="open",
                 title=title,
                 body=body,
+                repo_key=str(needy[work_key].get("repo_key") or ""),
+                kind=str(needy[work_key].get("kind") or ""),
             )
             if claimed is not None:
                 result = publisher.finalize_status_track(claimed)
                 self._finish_status_ticket(claimed, result, summary)
+                self._dispatch_track_webhook(entry, publisher, claimed, result, data=data)
         rows = {str(r["ticket_work_key"]): r for r in self.store.list_status_track_state(alias)}
         for work_key in sorted(rows):
             row = rows[work_key]
@@ -1750,10 +1842,13 @@ class StewardDaemon:
                 token=token,
                 operation="close",
                 close_reason=reason,
+                repo_key=str((underlying.repo_key if underlying is not None else "")),
+                kind=str((underlying.kind if underlying is not None else "")),
             )
             if claimed is not None:
                 result = publisher.finalize_status_track(claimed)
                 self._finish_status_ticket(claimed, result, summary)
+                self._dispatch_track_webhook(entry, publisher, claimed, result, data=data)
         # Human-close detection, throttled to min_interval_seconds.
         state = self.store.get_status_report_state(alias) or {}
         last_check = state.get("last_human_close_check_at")
@@ -1831,7 +1926,7 @@ class StewardDaemon:
                 provider = self._provider(status_repo)
                 publisher = self._publisher(status_repo, provider, self.refs[status_repo_key])
                 self.store.retarget_status_alias(alias, status_repo_key)
-                self._recover_status_tickets(alias, status_repo_key, publisher)
+                self._recover_status_tickets(alias, status_repo_key, publisher, entry)
                 self._record_scan_state(alias, scan_result, stamp)
                 fingerprint, body, data = build_alias_report(config, self.store, alias, now=stamp)
                 state = self.store.get_status_report_state(alias) or {}
@@ -1858,6 +1953,24 @@ class StewardDaemon:
                         if ticket is not None:
                             result = publisher.finalize_status_report(ticket)
                             self._finish_status_ticket(ticket, result, summary)
+                state = self.store.get_status_report_state(alias) or {}
+                overview_number = state.get("overview_issue_number")
+                if state.get("last_written_fingerprint") == fingerprint and overview_number is not None:
+                    provider_type = config.provider_by_name(entry.provider).type
+                    overview_event_key = f"overview:{fingerprint[:16]}"
+                    overview_payload = build_status_webhook_payload(
+                        "overview",
+                        overview_event_key,
+                        alias=alias,
+                        status_repo_key=status_repo_key,
+                        provider_type=provider_type,
+                        status_repo_url=entry.repo,
+                        overview_issue_number=int(overview_number),
+                        data=data,
+                    )
+                    self._dispatch_status_webhook(
+                        entry, publisher, "overview", overview_event_key, overview_payload
+                    )
                 self._run_status_tracks(
                     entry, status_repo_key, provider, publisher, data, summary, stamp
                 )

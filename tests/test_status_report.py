@@ -206,7 +206,8 @@ def test_migration_3_tables_and_column(tmp_path):
             cols = {r[1] for r in conn.exec_driver_sql("PRAGMA table_info(tickets)").fetchall()}
         assert {"repo_scan_state", "status_report_state", "status_track_state"} <= names
         assert "needs_human_reason" in cols
-        assert store.schema_status().applied_version == 3
+        assert store.schema_status().applied_version == 4
+        assert "status_webhook_events" in names
     finally:
         store.close()
 

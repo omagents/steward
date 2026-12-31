@@ -40,7 +40,7 @@ Steward は**単一のコンテナイメージ** `ghcr.io/omagents/steward` と�
 
 ### 2. イメージ
 
-`ghcr.io/omagents/steward`: `:canary` は `main` を追跡し、push のたびに公開されます（最新リリース `v0.2.0` を公開済み）。リリース（git tag `v*`）では `:<version>` と `:latest`、および chart `ghcr.io/omagents/charts/steward:<version>` が公開され、chart がビルドされるのはリリース時のみです。本番環境では `agent.image`（worker イメージ。daemon と同じアーティファクト）を digest で固定します: `ghcr.io/omagents/steward@sha256:...`。
+`ghcr.io/omagents/steward`: `:canary` は `main` を追跡し、push のたびに公開されます（最新リリース `v0.3.0` を公開済み）。リリース（git tag `v*`）では `:<version>` と `:latest`、および chart `ghcr.io/omagents/charts/steward:<version>` が公開され、chart がビルドされるのはリリース時のみです。本番環境では `agent.image`（worker イメージ。daemon と同じアーティファクト）を digest で固定します: `ghcr.io/omagents/steward@sha256:...`。
 
 ### 3. ワンラインインストーラー（docker compose）
 
@@ -204,6 +204,10 @@ status_reports:
     repo: https://github.com/drycc/steward-status
     issue_title: Steward status     # default
     min_interval_seconds: 300       # minimum seconds between overview rewrites
+    # webhook:                      # optional chat sink; absent = disabled
+    #   url: env:STEWARD_STATUS_WEBHOOK_URL   # secret reference; https for non-loopback hosts, no redirects
+    #   format: slack               # slack (default) | json
+    #   events: [overview, track_open, track_close]   # default: all three
 
 repos:
   - url: https://github.com/drycc/steward-status
@@ -219,10 +223,11 @@ repos:
 - ステータスリポジトリは許可リストにある `draft-pr` リポジトリである必要があります。worker の安全性要件（`required_checks`、`agent.sandbox: podman`）は適用されず、保守設定（`review`、`janitor`、`security.ecosystem`、`dependency_review`）を持ってはいけません。
 - 閲覧者ポリシー：ステータスリポジトリの閲覧範囲は、そこへ報告するどのリポジトリよりも厳しいか同等でなければなりません。レポートにはリポジトリ名、ticket の種類と状態、リンク、無害化されたタイトルと理由が含まれ、秘密情報は含まれません。
 - 動作：概要の書き換えは報告対象の状態が変化した場合のみで、`min_interval_seconds` ごとに最大 1 回です。追跡 issue のタイトルは `[needs human] ...` で、項目が人手を必要としなくなると閉じられ、人が閉じた後は再び開かれません。`steward status [--alias <name>] [--json]` はレポートを読み取り専用で表示し、`steward doctor` は各別名と概要 issue の状態を一覧します。
+- 任意のチャット webhook：`status_reports.<alias>.webhook` は状態変化（`overview`、`track_open`、`track_close`）ごとに Slack 互換（デフォルト `format: slack`）または汎用 JSON エンドポイントへ 1 件のメッセージを投稿します。イベントは最大 1 回だけ配信され、人が閉じた issue では送信されません。ペイロードはリポジトリキー、件数、リンク、クローズ理由のみを含み、issue タイトルや ticket の理由は含みません。URL はシークレットとして扱い（`env:`/`file:` を推奨、非 loopback は HTTPS、リダイレクト不追従、タイムアウト 10 秒）、呼び出すのは daemon のみです。閲覧者ポリシーはチャットチャネルにも適用されます。
 
 ## ステータス
 
-MVP ランタイムは本リポジトリに実装されており、push のたびに CI で検証されています。Python 3.12 と 3.13 で PostgreSQL を使ったユニット/契約テスト、配布イメージを使った実際の rootless-podman サンドボックステスト、使い捨ての Gitea 1.22.6 と GitLab CE 17.5.2 に対する実際のプロバイダー E2E、kind ベースの Helm chart E2E です。デプロイは Helm chart または docker compose の**み**でサポートされます（systemd unit はありません。`pip install` は開発者ワークフローです）。本番の `draft-pr` 書き込みには、敵対的受入テストスイートとパイロット go/no-go チェックリスト（`docs/runbooks/pilot-openstor.md`）の通過が引き続き必要です。最新の公開リリースは `v0.2.0` です（最初のリリースは `v0.1.0`）。`:latest` はリリースに追従し、`:canary` は `main` を追跡します。
+MVP ランタイムは本リポジトリに実装されており、push のたびに CI で検証されています。Python 3.12 と 3.13 で PostgreSQL を使ったユニット/契約テスト、配布イメージを使った実際の rootless-podman サンドボックステスト、使い捨ての Gitea 1.22.6 と GitLab CE 17.5.2 に対する実際のプロバイダー E2E、kind ベースの Helm chart E2E です。デプロイは Helm chart または docker compose の**み**でサポートされます（systemd unit はありません。`pip install` は開発者ワークフローです）。本番の `draft-pr` 書き込みには、敵対的受入テストスイートとパイロット go/no-go チェックリスト（`docs/runbooks/pilot-openstor.md`）の通過が引き続き必要です。最新の公開リリースは `v0.3.0` です（最初のリリースは `v0.1.0`）。`:latest` はリリースに追従し、`:canary` は `main` を追跡します。
 
 ## ライセンス
 

@@ -445,10 +445,30 @@ _MIGRATION_3_TABLES = (
 _MIGRATION_3_SQLITE = _MIGRATION_3_TABLES
 _MIGRATION_3_POSTGRES = _MIGRATION_3_TABLES
 
+# Migration 4: status webhook delivery ledger (spec 2026-12-31 §6.8).
+_MIGRATION_4_TABLES = (
+    """
+    CREATE TABLE IF NOT EXISTS status_webhook_events (
+        alias TEXT NOT NULL,
+        event_key TEXT NOT NULL,
+        event_type TEXT NOT NULL,
+        status TEXT NOT NULL,
+        http_status INTEGER,
+        error TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (alias, event_key)
+    )
+    """,
+)
+_MIGRATION_4_SQLITE = _MIGRATION_4_TABLES
+_MIGRATION_4_POSTGRES = _MIGRATION_4_TABLES
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, "core_state", _MIGRATION_1_SQLITE, _MIGRATION_1_POSTGRES),
     Migration(2, "memory", _MIGRATION_2_SQLITE, _MIGRATION_2_POSTGRES),
     Migration(3, "status_report", _MIGRATION_3_SQLITE, _MIGRATION_3_POSTGRES),
+    Migration(4, "status_webhook", _MIGRATION_4_SQLITE, _MIGRATION_4_POSTGRES),
 )
 CURRENT_SCHEMA_VERSION = max(migration.version for migration in MIGRATIONS)
 
@@ -1371,6 +1391,8 @@ class Store:
         title: str = "",
         body: str = "",
         close_reason: str = "",
+        repo_key: str = "",
+        kind: str = "",
     ) -> Ticket | None:
         """Atomically sequence and claim one tracking open/close; None when blocked."""
         self._require_ready()
@@ -1437,6 +1459,8 @@ class Store:
                     "title": title,
                     "body": body,
                     "close_reason": close_reason,
+                    "repo_key": repo_key,
+                    "kind": kind,
                     "claimed_at": time.time(),
                 },
                 created_at=now,
@@ -1625,6 +1649,59 @@ class Store:
                     {"at": utcnow(), "wk": ticket.work_key},
                 )
         return old
+
+    def claim_status_webhook_event(self, *, alias: str, event_key: str, event_type: str) -> bool:
+        """At-most-once claim: True when this event key has never been seen for the alias."""
+        self._require_ready()
+        now = utcnow()
+        with self.write_tx() as conn:
+            result = conn.execute(
+                text(
+                    "INSERT INTO status_webhook_events (alias, event_key, event_type, status, created_at, updated_at) "
+                    "VALUES (:alias, :event_key, :event_type, 'claimed', :now, :now) "
+                    "ON CONFLICT (alias, event_key) DO NOTHING"
+                ),
+                {"alias": alias, "event_key": event_key, "event_type": event_type, "now": now},
+            )
+            return result.rowcount == 1
+
+    def finish_status_webhook_event(
+        self,
+        alias: str,
+        event_key: str,
+        *,
+        delivered: bool,
+        http_status: int | None,
+        error: str | None,
+    ) -> None:
+        self._require_ready()
+        with self.write_tx() as conn:
+            conn.execute(
+                text(
+                    "UPDATE status_webhook_events SET status = :status, http_status = :http_status, "
+                    "error = :error, updated_at = :now WHERE alias = :alias AND event_key = :event_key"
+                ),
+                {
+                    "status": "delivered" if delivered else "failed",
+                    "http_status": http_status,
+                    "error": error,
+                    "now": utcnow(),
+                    "alias": alias,
+                    "event_key": event_key,
+                },
+            )
+
+    def list_status_webhook_events(self, alias: str, *, limit: int = 20) -> list[dict[str, Any]]:
+        self._require_ready()
+        with self._read() as conn:
+            rows = conn.execute(
+                text(
+                    "SELECT * FROM status_webhook_events WHERE alias = :alias "
+                    "ORDER BY created_at DESC, event_key DESC LIMIT :limit"
+                ),
+                {"alias": alias, "limit": limit},
+            ).mappings().all()
+        return [dict(row) for row in rows]
 
     def get_repo_scan_state(self, repo_key: str) -> dict[str, Any] | None:
         self._require_ready()

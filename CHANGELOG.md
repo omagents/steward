@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-31
+
+### Added
+
+- Status report webhook sink (status-report spec Revision 8, Phase 3): an alias may declare an optional `webhook` (`url` secret reference, `format: slack|json`, `events` subset of `overview`, `track_open`, `track_close`). The daemon posts one message per state change at most once (Migration 4 `status_webhook_events`), built from operator-trusted identifiers and counts only, through the outbound sanitization pipeline with the webhook URL treated as a secret. Egress is daemon-side to the exact configured URL only (https for non-loopback hosts, redirects never followed, 10 s timeout, 16 KiB response cap); workers gain no new route or secret. `steward status` and `steward doctor` show webhook format/events and failed deliveries without the URL; `validate_write(operation="status-webhook")` guards delivery. The Gitea live-provider E2E now delivers real webhook events to a loopback HTTP sink.
+
 ## [0.2.0] - 2026-12-31
 
 ### Added

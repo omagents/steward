@@ -422,6 +422,8 @@ def run_gitea_status_report() -> dict[str, Any]:
     recovery adopting an already-created tracking issue.
     """
     import hashlib
+    import http.server
+    import threading
     from dataclasses import replace
 
     from steward.config import (
@@ -432,6 +434,7 @@ def run_gitea_status_report() -> dict[str, Any]:
         RetroConfig,
         ServerConfig,
         StatusReportConfig,
+        StatusWebhookConfig,
         StorageConfig,
         repo_key_for,
     )
@@ -456,6 +459,38 @@ def run_gitea_status_report() -> dict[str, Any]:
     status_key = repo_key_for("e2e", status_url)
     base_number = int(time.time()) % 100000 + 1000
 
+    webhook_posts: list[dict[str, Any]] = []
+    webhook_secret = "WEBHOOKSECRET42"
+
+    class _WebhookHandler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length") or 0)
+            body = self.rfile.read(length).decode("utf-8", errors="replace")
+            webhook_posts.append(
+                {
+                    "path": self.path,
+                    "body": body,
+                    "content_type": self.headers.get("Content-Type"),
+                    "user_agent": self.headers.get("User-Agent"),
+                }
+            )
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"ok":true}')
+
+        def log_message(self, *args: Any) -> None:  # noqa: D401
+            return
+
+    webhook_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _WebhookHandler)
+    webhook_port = webhook_server.server_address[1]
+    webhook_url = f"http://127.0.0.1:{webhook_port}/hook?token={webhook_secret}"
+    webhook_thread = threading.Thread(target=webhook_server.serve_forever, daemon=True)
+    webhook_thread.start()
+
+    def posted_events() -> list[dict[str, Any]]:
+        return [json.loads(post["body"]) for post in webhook_posts]
+
     with tempfile.TemporaryDirectory(prefix="steward-status-e2e-") as tmp:
         config = Config(
             version=1,
@@ -479,7 +514,17 @@ def run_gitea_status_report() -> dict[str, Any]:
                 RepoConfig(url=target_url, provider="e2e", language="", mode="observe", status_report=alias),
             ),
             status_reports=(
-                StatusReportConfig(alias=alias, provider="e2e", repo=status_url, min_interval_seconds=0),
+                StatusReportConfig(
+                    alias=alias,
+                    provider="e2e",
+                    repo=status_url,
+                    min_interval_seconds=0,
+                    webhook=StatusWebhookConfig(
+                        url=webhook_url,
+                        format="json",
+                        events=("overview", "track_open", "track_close"),
+                    ),
+                ),
             ),
         )
         store = SqliteStore(config.storage.sqlite_path)
@@ -531,12 +576,17 @@ def run_gitea_status_report() -> dict[str, Any]:
             assert len(first_tracks) == 1, first_tracks
             assert first_tracks[0].title.startswith("[needs human]")
             assert first_tracks[0].state in {"open", "opened"}
+            events = posted_events()
+            assert sorted(e["event"] for e in events) == ["overview", "track_open"], events
+            assert [e["event"] for e in events if e["event"] == "track_open" and e["ticket"]["work_key"] == first.work_key]
 
-            # 2. Idle pass: no rewrite, no new issue.
+            # 2. Idle pass: no rewrite, no new issue, no new webhook event.
             count_before = len(issues_all())
+            posts_before = len(webhook_posts)
             daemon._run_status_reports(ScanResult(), RunSummary())
             assert len(issues_all()) == count_before
             assert overviews()[0].body == body_after_first
+            assert len(webhook_posts) == posts_before
 
             # 3. State change rewrites the same overview issue (seq=2).
             second = add_needy(base_number + 1)
@@ -546,6 +596,8 @@ def run_gitea_status_report() -> dict[str, Any]:
             assert "seq=2" in overview[0].body
             second_token = hashlib.sha256(second.work_key.encode("utf-8")).hexdigest()[:16]
             assert len(tracks(f"steward:status-track ticket={second_token} alias={alias}")) == 1
+            new_events = posted_events()[2:]
+            assert sorted(e["event"] for e in new_events) == ["overview", "track_open"], new_events
 
             # 4. Reset makes a ticket non-current: the tracking issue closes.
             store.next_reset_generation(target_key, "issue", str(base_number))
@@ -554,6 +606,13 @@ def run_gitea_status_report() -> dict[str, Any]:
             assert closed.state in {"closed"}, closed.state
             row = store.get_status_track_state(first.work_key, alias)
             assert row is not None and row["state"] == "closed", row
+            close_events = [
+                e for e in posted_events()
+                if e["event"] == "track_close" and e["ticket"]["work_key"] == first.work_key
+            ]
+            assert len(close_events) == 1, close_events
+            assert close_events[0]["ticket"]["state"] == "closed"
+            assert close_events[0]["ticket"]["close_reason"] == "resolved"
 
             # 5. A human-closed tracking issue is not reopened while the ticket
             # still needs a human.
@@ -566,13 +625,16 @@ def run_gitea_status_report() -> dict[str, Any]:
             assert len(third_tracks) == 1
             provider.close_issue(status_ref, third_tracks[0].number)
             before_human = len(issues_all())
+            posts_before_human = len(webhook_posts)
             daemon._run_status_reports(ScanResult(), RunSummary())
             assert len(issues_all()) == before_human
             row = store.get_status_track_state(third.work_key, alias)
             assert row is not None and row["state"] == "closed_by_human", row
+            assert len(webhook_posts) == posts_before_human  # human close sends no webhook event
             before_repeat = len(issues_all())
             daemon._run_status_reports(ScanResult(), RunSummary())
             assert len(issues_all()) == before_repeat
+            assert len(webhook_posts) == posts_before_human
             assert len(tracks(f"steward:status-track ticket={third_token} alias={alias}")) == 1
 
             # 6. Crash between create and commit: recovery adopts the existing issue.
@@ -609,6 +671,12 @@ def run_gitea_status_report() -> dict[str, Any]:
             assert [i.number for i in adopted] == [pre_created.number], adopted
             row = store.get_status_track_state(fourth.work_key, alias)
             assert row is not None and row["state"] == "open" and row["issue_number"] == pre_created.number
+            recovery_events = [
+                e for e in posted_events()
+                if e["event"] == "track_open" and e["ticket"]["work_key"] == fourth.work_key
+            ]
+            assert len(recovery_events) == 1
+            assert recovery_events[0]["ticket"]["issue_number"] == pre_created.number
 
             # 7. A needs_human status-report ticket blocks further overview writes.
             fp, _body, _data = build_alias_report(config, store, alias)
@@ -619,21 +687,42 @@ def run_gitea_status_report() -> dict[str, Any]:
             fetched = store.get(blocked.work_key)
             assert fetched is not None
             store.update_cas(replace(fetched, status="needs_human"), "running")
-            add_needy(base_number + 4)
+            fifth = add_needy(base_number + 4)
             overview_before = overviews()[0].body
+            overview_events_before = sum(1 for e in posted_events() if e["event"] == "overview")
             daemon._run_status_reports(ScanResult(), RunSummary())
             assert overviews()[0].body == overview_before
+            events_after_block = posted_events()
+            assert sum(1 for e in events_after_block if e["event"] == "overview") == overview_events_before
+            fifth_token = hashlib.sha256(fifth.work_key.encode("utf-8")).hexdigest()[:16]
+            assert any(
+                e["event"] == "track_open" and e["ticket"]["work_key"] == fifth.work_key
+                for e in events_after_block
+            )
             # Reset the blocking ticket so the overview can move again.
             store.next_reset_generation(status_key, "status-report", blocked.work_key)
             daemon._run_status_reports(ScanResult(), RunSummary())
             assert overviews()[0].body != overview_before
+            assert sum(1 for e in posted_events() if e["event"] == "overview") == overview_events_before + 1
+
+            # All deliveries succeeded; the webhook URL secret never appears in
+            # any payload and every posted body is one JSON object.
+            rows = store.list_status_webhook_events(alias)
+            assert rows and all(row["status"] == "delivered" for row in rows), rows
+            assert len(rows) == len(webhook_posts)
+            assert all(post["content_type"] == "application/json" for post in webhook_posts)
+            assert all(webhook_secret not in post["body"] for post in webhook_posts)
+            assert all(webhook_secret not in json.dumps(row) for row in rows)
 
             return {
                 "provider": "gitea",
                 "alias": alias,
                 "overview_issue": overviews()[0].number,
                 "recovered_issue": pre_created.number,
+                "webhook_events": len(rows),
                 "checks": "pass",
             }
         finally:
             store.close()
+            webhook_server.shutdown()
+            webhook_server.server_close()

@@ -51,6 +51,25 @@ def _validate_url(url: str, *, label: str, allow_path: bool = True) -> None:
         raise ConfigError(f"{label} must not include query or fragment")
 
 
+def _validate_webhook_url(url: str, *, label: str) -> None:
+    if len(url) > 2048:
+        raise ConfigError(f"{label} must be at most 2048 characters")
+    try:
+        parsed = urlparse(url)
+    except Exception as exc:  # pragma: no cover - urlparse is permissive
+        raise ConfigError(f"{label} is not a valid URL") from exc
+    if parsed.scheme not in {"http", "https"}:
+        raise ConfigError(f"{label} must use http or https")
+    if not parsed.hostname:
+        raise ConfigError(f"{label} must include a host")
+    if parsed.scheme != "https" and not _is_loopback(parsed.hostname):
+        raise ConfigError(f"{label} must use HTTPS for non-loopback hosts")
+    if parsed.username or parsed.password:
+        raise ConfigError(f"{label} must not embed credentials")
+    if parsed.fragment:
+        raise ConfigError(f"{label} must not include a fragment")
+
+
 def _reject_unknown(mapping: Mapping[str, Any], allowed: set[str], where: str) -> None:
     if not isinstance(mapping, Mapping):
         raise ConfigError(f"{where} must be a mapping")
@@ -176,6 +195,15 @@ class DependencyReviewConfig:
 
 
 @dataclass(frozen=True)
+class StatusWebhookConfig:
+    """Optional chat webhook second sink for one alias (spec 2026-12-31 §6.8)."""
+
+    url: str = field(repr=False)
+    format: str = "slack"
+    events: tuple[str, ...] = ("overview", "track_open", "track_close")
+
+
+@dataclass(frozen=True)
 class StatusReportConfig:
     """One status report sink (spec 2026-12-31 §3). """
 
@@ -184,6 +212,7 @@ class StatusReportConfig:
     repo: str
     issue_title: str = "Steward status"
     min_interval_seconds: int = 300
+    webhook: StatusWebhookConfig | None = None
 
 
 def repo_key_for(provider_name: str, url: str) -> str:
@@ -439,7 +468,10 @@ _DEPENDENCY_REVIEW_FIELDS = {
 }
 _DEPENDENCY_GROUP_FIELDS = {"name", "packages", "require_aligned", "engines"}
 _STATUS_REPORT_ALIAS_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
-_STATUS_REPORT_FIELDS = {"provider", "repo", "issue_title", "min_interval_seconds"}
+_STATUS_REPORT_FIELDS = {"provider", "repo", "issue_title", "min_interval_seconds", "webhook"}
+_STATUS_WEBHOOK_FIELDS = {"url", "format", "events"}
+_STATUS_WEBHOOK_FORMATS = ("slack", "json")
+_STATUS_WEBHOOK_EVENTS = ("overview", "track_open", "track_close")
 _STEWARD_MARKER_RE = re.compile(r"<!--\s*steward:", re.IGNORECASE)
 _ROOT_FIELDS = {
     "version",
@@ -845,7 +877,44 @@ def _overlap(patterns: Sequence[str], required: Sequence[str]) -> bool:
     return False
 
 
-def _parse_status_reports(raw: Any, *, providers_by_name: Mapping[str, ProviderConfig]) -> tuple[StatusReportConfig, ...]:
+def _parse_status_webhook(
+    alias: str, raw: Any, *, env: Mapping[str, str], warnings: list[str]
+) -> StatusWebhookConfig | None:
+    if raw is None:
+        return None
+    where = f"status_reports.{alias}.webhook"
+    if not isinstance(raw, Mapping):
+        raise ConfigError(f"{where} must be a mapping")
+    _reject_unknown(raw, _STATUS_WEBHOOK_FIELDS, where)
+    if "url" not in raw:
+        raise ConfigError(f"{where} requires a url")
+    url_value = _resolve_secret(raw.get("url"), env=env, label=f"{where}.url", warnings=warnings)
+    _validate_webhook_url(url_value, label=f"{where}.url")
+    fmt = raw.get("format", "slack")
+    if not isinstance(fmt, str) or fmt not in _STATUS_WEBHOOK_FORMATS:
+        raise ConfigError(f"{where}.format must be one of {', '.join(_STATUS_WEBHOOK_FORMATS)}")
+    events_raw = raw.get("events", list(_STATUS_WEBHOOK_EVENTS))
+    if not isinstance(events_raw, list) or not events_raw:
+        raise ConfigError(f"{where}.events must be a non-empty list")
+    events: list[str] = []
+    for item in events_raw:
+        if not isinstance(item, str) or item not in _STATUS_WEBHOOK_EVENTS:
+            raise ConfigError(
+                f"{where}.events entries must be among {', '.join(_STATUS_WEBHOOK_EVENTS)}"
+            )
+        if item in events:
+            raise ConfigError(f"{where}.events contains duplicate {item!r}")
+        events.append(item)
+    return StatusWebhookConfig(url=url_value, format=fmt, events=tuple(events))
+
+
+def _parse_status_reports(
+    raw: Any,
+    *,
+    providers_by_name: Mapping[str, ProviderConfig],
+    env: Mapping[str, str],
+    warnings: list[str],
+) -> tuple[StatusReportConfig, ...]:
     if raw is None:
         return ()
     if not isinstance(raw, Mapping):
@@ -878,6 +947,9 @@ def _parse_status_reports(raw: Any, *, providers_by_name: Mapping[str, ProviderC
         interval = _positive_int(
             body.get("min_interval_seconds", 300), label=f"status_reports.{alias}.min_interval_seconds"
         )
+        webhook = _parse_status_webhook(
+            alias, body.get("webhook"), env=env, warnings=warnings
+        )
         entries.append(
             StatusReportConfig(
                 alias=alias,
@@ -885,6 +957,7 @@ def _parse_status_reports(raw: Any, *, providers_by_name: Mapping[str, ProviderC
                 repo=repo,
                 issue_title=title,
                 min_interval_seconds=interval,
+                webhook=webhook,
             )
         )
     return tuple(entries)
@@ -1108,7 +1181,12 @@ def load_config(
             raise ConfigError("dependency_bots must be a mapping")
         dependency_bots = _parse_dependency_bots(dependency_bots_raw)
 
-    status_reports = _parse_status_reports(raw.get("status_reports"), providers_by_name=providers_by_name)
+    status_reports = _parse_status_reports(
+        raw.get("status_reports"),
+        providers_by_name=providers_by_name,
+        env=env_map,
+        warnings=warnings,
+    )
     status_repo_keys = frozenset(repo_key_for(e.provider, e.repo) for e in status_reports)
 
     repo_raws = raw.get("repos", [])

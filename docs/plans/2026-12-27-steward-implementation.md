@@ -1205,3 +1205,14 @@ Scope: `docs/specs/2026-12-31-status-report-design.md` (see its Appendix H for i
 - Phase 0 (commit `a12a912`): `status_reports` config and validation, `RepoConfig.is_status_repo`, scanner/loop/doctor exclusions, Migration 3, `ScanResult.errors_by_repo`, `ticket_is_current`, fingerprint, overview renderer, read-only `steward status`.
 - Phases 1–2: store claim/complete/retarget methods, `Publisher.finalize_status_report` / `finalize_status_track`, `validate_write` operations `status-report` and `status-track`, adapter `create_issue` / `update_issue_body` / `close_issue` / `list_open_issues(state=)` / `Issue.is_pull_request`, the status pass in `run_once` (retarget, recovery, scan-state recording, overview, tracking open/close/human-close), doctor and status observability, ticket reset guard.
 - Acceptance: `tests/test_status_report.py` (Phase 0) and `tests/test_status_report_writes.py` (Phases 1–2, including recovery, human-close, reference-removal and tracking-only cases) pass on SQLite and PostgreSQL; provider issue-write protocol tests pass for GitHub, Gitea and GitLab.
+
+### Task 22: Status report webhook sink (Phase 3)
+
+Scope: `docs/specs/2026-12-31-status-report-design.md` Revision 8 (§6.8, Appendix I).
+
+- Config: `status_reports.<alias>.webhook` (`url` secret reference, `format`, `events`) with fail-closed validation and URL policy.
+- Store: Migration 4 `status_webhook_events`; at-most-once claim/finish/list methods.
+- Publisher/validation: `send_status_webhook` (single POST, no redirects, 10 s timeout, 16 KiB response cap, sanitized error) and `validate_write(operation="status-webhook")`; webhook URL added to the active-secret set.
+- Orchestrator: dispatch `overview`, `track_open`, `track_close` events from the status pass (never for `closed_by_human`); failures never affect status-pass outcomes.
+- CLI: `steward status` and `steward doctor` show webhook format/events and failed deliveries without the URL.
+- Acceptance: `tests/test_status_webhook.py` (config, delivery, failure/redirect/transport, secret handling, CLI output) on SQLite and PostgreSQL; the Gitea live-provider E2E delivers to a loopback HTTP sink (overview/track open/track close, idle silence, human-close silence, no secret leakage).

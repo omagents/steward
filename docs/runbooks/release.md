@@ -38,3 +38,20 @@ Local gates on the release commit:
 - Website checks: `zola build`, `check_links.py`, `test_docs_examples.py` → OK.
 
 CI on `main` and the release workflow results are recorded in the release PR/summary and the GitHub Release for `v0.2.0`.
+
+## Acceptance record — v0.3.0 (2026-12-31)
+
+Scope: status report webhook sink (status-report spec Revision 8, Phase 3).
+
+Local gates on the release commit:
+
+- SQLite offline suite: `361 passed, 4 skipped` (including `tests/test_status_webhook.py`, 27 tests).
+- PostgreSQL 16 (disposable container, cleaned up): `365 passed`.
+- Delivery image built from `containers/Containerfile` (`sha256:61ab05d3a3b3…`); both roles smoke-tested.
+- Real rootless Podman integration: `STEWARD_RUN_SANDBOX_TESTS=1 pytest tests/integration -q` → `1 passed`.
+- Live Gitea 1.22.6 (disposable container, cleaned up): `tests/e2e/test_live_providers.py -k gitea` → `2 passed`; the status-report leg delivered real webhook events to a loopback HTTP sink (overview, track open, track close, idle silence, human-close silence, no secret in any payload) and asserted all deliveries recorded as delivered.
+- Helm: `helm lint charts/steward` → `0 failed`; `helm template -f tests/e2e/ci/kind-values.yaml` renders.
+- Example configuration validates (`configuration valid: 3 provider(s), 1 repositor(y/ies)`).
+- Website checks: `zola build`, `check_links.py`, `test_docs_examples.py` → OK.
+
+CI on `main` and the release workflow results are recorded in the release summary and the GitHub Release for `v0.3.0`.

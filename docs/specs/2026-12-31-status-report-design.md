@@ -1,8 +1,8 @@
 # Steward Status Report — Design Spec
 
 **Date:** 2026-12-31
-**Revision:** 7 (revised after six review rounds; see Appendices B–G)
-**Status:** Approved — Phases 0–2 implemented (2026-12-31); see Appendix H for implementation notes
+**Revision:** 8 (Phase 3 webhook sink added; see Appendix I and B–G)
+**Status:** Approved — Phases 0–3 implemented (2026-12-31); see Appendices H and I for implementation notes
 **Depends on:** `docs/specs/2026-12-27-steward-design.md` (Revision 33), `docs/specs/2026-12-28-dependency-review-design.md` (Revision 1)
 
 ## 1. Purpose
@@ -14,7 +14,7 @@ This spec adds an **outbound status report**: Steward rewrites one overview issu
 ## 2. Non-goals
 
 - No inbound interface of any kind (no HTTP server, no metrics port, no web UI).
-- No chat or webhook delivery in this revision. The report is rendered as structured data first; a chat sink can be added later behind the egress proxy allowlist.
+- Chat webhook delivery is optional, outbound-only and disabled by default; it is defined in §6.8 with its own egress decision and adds no inbound interface and no new worker capability.
 - No change to how work is selected, authorized, or published for target repositories.
 - No writes to target repositories from this feature. The only writes go to status repositories.
 - No change to retro scope.
@@ -30,6 +30,10 @@ status_reports:
     repo: https://github.com/drycc/steward-status
     issue_title: Steward status                   # default
     min_interval_seconds: 300                     # minimum time between overview rewrites
+    webhook:                                      # optional chat sink (spec §6.8); absent = disabled
+      url: env:STEWARD_STATUS_WEBHOOK_URL         # secret reference; https (loopback http allowed)
+      format: slack                               # slack (default) | json
+      events: [overview, track_open, track_close] # default: all three
 
 repos:
   - url: https://github.com/drycc/steward-status
@@ -47,6 +51,9 @@ repos:
 | `status_reports.<alias>.repo` | str | required | URL of the status repository |
 | `status_reports.<alias>.issue_title` | str | `Steward status` | non-empty, single line, at most 200 characters, no Steward marker |
 | `status_reports.<alias>.min_interval_seconds` | int | `300` | positive; minimum interval between overview rewrites and between human-close checks |
+| `status_reports.<alias>.webhook.url` | secret ref | required with `webhook` | absolute URL, https for non-loopback (loopback http allowed), no userinfo/fragment, at most 2048 characters; resolved through `env:`/`file:` (literal allowed with the standard literal-secret warning); treated as a secret |
+| `status_reports.<alias>.webhook.format` | str | `slack` | `slack` (Slack-compatible `{"text": ...}`) or `json` (structured event object) |
+| `status_reports.<alias>.webhook.events` | list | all three | non-empty subset of `overview`, `track_open`, `track_close` |
 | `repos[].status_report` | str | absent | alias into `status_reports`; absent means the repository is not reported |
 
 Repositories are identified by the normalized `repo_key` (`provider:host/path`, as `RepoConfig.key` computes it), never by raw URL.
@@ -63,6 +70,7 @@ Validation rules (fail-closed, at load time):
 - An alias referenced by no repository is rejected as dead configuration.
 - When `retro.enabled` is true, `retro.target_repo` must not be a status repository.
 - Unknown fields are rejected. `status_reports: {}` or an absent block disables the feature.
+- A `webhook` block must reject unknown fields, an unknown `format`, an empty or unknown `events` entry, and an invalid URL (wrong scheme, non-loopback http, embedded credentials, fragment, over 2048 characters). The webhook URL is a secret and is redacted from every outbound text, error and log line; a secret value is never stored in the database.
 - `RepoConfig` gains a derived, non-YAML field `is_status_repo: bool` set by `load_config`, so every check below works without the full `Config` object.
 
 Validation warning (not an error): repositories that reference no alias and are not status repositories are listed in a load warning. `steward status` shows the same list.
@@ -92,6 +100,12 @@ The report is rendered from the ticket store and three new state tables. It neve
 | `tickets` (new column) | `needs_human_reason` (nullable, at most 300 characters) | set on every transition into `needs_human` and every non-retryable `failed`, including transitions made by `reconcile.py` and `retro.py`; sanitized with all configured secrets; rendered as the kind when null |
 
 `ScanResult` gains `errors_by_repo: dict[repo_key, list[str]]` alongside its flat `errors`, so scan health can be attributed per repository.
+
+Migration 4 adds the webhook delivery table:
+
+| Table | Columns | Purpose |
+|---|---|---|
+| `status_webhook_events` | (`alias`, `event_key`) PK, `event_type`, `status` (`claimed` / `delivered` / `failed`), `http_status` (nullable), `error` (nullable, sanitized), `created_at`, `updated_at` | at-most-once webhook delivery per event (§6.8) |
 
 Three atomic store methods replace generic claim/update for this feature, because `Store.claim` and `Store.update` each open their own transaction:
 
@@ -206,18 +220,39 @@ Errors keep the existing classification: `ProviderAuthError` for 401/403, `Provi
 
 A repository can become a status repository while tickets of other kinds still reference it. The status pass never touches those tickets; instead every legacy path named in §4 exits early for `is_status_repo`, and `steward doctor` reports such tickets as `orphaned on status repository` for the operator to reset or let expire. Recovery writes that currently bypass `validate_write` (the direct `create_change_request` in `_reconcile_interrupted`) are brought behind the validator so that the status-repository exclusion covers them too.
 
+### 6.8 Webhook sink (chat notifications)
+
+An alias may declare one optional `webhook` (§3). Delivery is daemon-side, outbound-only and disabled unless configured; workers gain no network route, proxy token, environment value or secret from it.
+
+**Events.** Event keys are stable functions of state, so a retried pass cannot create a second event:
+
+- `overview` (`overview:<fingerprint[:16]>`): the current overview fingerprint has been written (or equals `last_written_fingerprint`) and `overview_issue_number` is known. Enabling a webhook later therefore sends one message for the current state on the next pass and none while state is idle.
+- `track_open` (`track:<token>:open:s<seq>`): a tracking-open ticket completed with `state = open`.
+- `track_close` (`track:<token>:close:s<seq>`): a tracking-close ticket completed with `state = closed` (resolved, reference removed or deleted). A human-closed issue (`closed_by_human`) is a human action and sends no webhook event.
+
+**Payloads.** Payloads carry only operator-trusted identifiers and counts: alias, event, event key, status repository key, overview issue number and URL (derived from the configured status repository URL), repository and needs-human counts, the sorted repo keys that need a human, and for tracking events the ticket's repo key, kind, work key, tracking issue number/URL and state/close reason. They contain no repository titles, ticket reasons or other untrusted text and no secrets.
+
+- `format: json` posts one JSON object: `{"source": "steward", "alias", "event", "event_key", "status_repository", "overview_issue", "overview_url", "repositories", "needs_human", "needs_human_repos", "ticket"}` (`ticket` only for tracking events, with `repo_key`, `kind`, `work_key`, `issue_number`, `url`, `state`, `close_reason`).
+- `format: slack` (default) posts `{"text": "..."}` with one neutralized line per event, for example `[Steward] <alias>: <n> item(s) need a human across <m> repositor(y/ies) (<repo keys>) — <overview_url>`; Slack mrkdwn metacharacters `<`, `>`, `&` are entity-escaped and `@channel`/`@here`/`@everyone` mentions are neutralized.
+
+**Egress allowlist decision (Phase 3).** The only allowed destination is the exact URL configured in `status_reports.<alias>.webhook.url`; the URL comes from operator configuration and is never derived from repository content. Non-loopback hosts require https, userinfo and fragments are rejected, and redirects are never followed (`follow_redirects=False`; a 3xx response is a delivery failure), so a webhook response cannot redirect daemon egress to another host. Each delivery is one POST with a 10 second timeout; the response body is read with a 16 KiB cap and discarded (never logged or stored). Only the HTTP status code and a sanitized error class are recorded. No retry loop exists.
+
+**Sanitization.** The assembled payload passes `prepare_outbound_text` (Steward marker stripping, command neutralization, `detect_secrets` against every active secret including the webhook URL itself) and JSON encoding; if the webhook URL or any other configured secret appears in the payload, or a Steward marker remains, the delivery fails closed and is recorded as `failed` without any HTTP request.
+
+**At-most-once delivery.** Before the POST, one `write_tx()` inserts the `(alias, event_key)` row with `status = claimed` via `ON CONFLICT DO NOTHING`; a row that already exists is never sent again. After the single attempt the row is updated to `delivered` or `failed` with the HTTP status and sanitized error. A crash between claim and POST loses that notification (the overview and tracking issues remain the durable source of truth) and never duplicates one; there is no automatic retry. Delivery failures never change the status-pass outcome, never create tickets and never block overview or tracking writes.
+
 ## 7. Safety and invariants
 
 | Parent invariant | How this design satisfies it |
 |---|---|
 | 1 untrusted worker, trusted publisher | reports are rendered daemon-side from the store; workers are not involved |
-| 3 default-deny execution environment | no new egress route, environment value, or proxy token |
+| 3 default-deny execution environment | no new worker egress route, environment value, or proxy token; the optional webhook is daemon-side, exact configured URL only, no redirects, and https for non-loopback hosts (§6.8) |
 | 5 authorization at selection and publication | status repositories must be allowlisted `draft-pr` repositories; every write is validated against the alias that authorized it; markers count only for bot-authored non-pull-request issues |
 | 6 fail-closed publication validator | both operations check repository, alias, mode, sequence, interval, marker ownership, and outbound text before writing |
 | 7 draft only, human merge | no change requests are created or modified |
 | 8 deterministic idempotency | monotonic per-alias and per-target sequences; at most one blocking ticket per alias and per tracking target; fingerprint-based change detection; marker- and state-bound recovery; issue numbers stored in state |
 | needs_human never auto-reruns without reset | the at-most-one rule stops new sequences while a `status-report` ticket is `needs_human`; recovery only retries the ticket's own sequence |
-| 12 outbound content is sanitized | configured secrets are redacted from raw fragments before any transformation; untrusted text is then generic-redacted, escaped, truncated and neutralized; titles and bodies pass `prepare_outbound_text`; `detect_secrets` with the all-provider secret set stays fail-closed on the assembled payload |
+| 12 outbound content is sanitized | configured secrets are redacted from raw fragments before any transformation; untrusted text is then generic-redacted, escaped, truncated and neutralized; titles, bodies and webhook JSON pass `prepare_outbound_text`; `detect_secrets` with the all-provider and webhook-URL secret set stays fail-closed on the assembled payload |
 | observe performs no provider writes | target repositories may be in `observe` mode because the write is attributed to the status repository, which must be `draft-pr` |
 | single writer | `repo_scan_state` and all status state are written only by the writer-locked daemon |
 
@@ -227,7 +262,8 @@ Status repositories hold no secrets: bodies contain repository URLs, ticket kind
 
 - `steward status [--alias <name>] [--json] --config <path>` prints the report without writing anything, plus uncovered repositories and orphaned tracking issues. Unknown alias → exit 2 with a message; unconfigured `status_reports` → exit 0 with a note; pending migrations or unreadable store → exit 1. `--json` emits the fingerprint document with sections.
 - `steward ticket list` shows `status-report` and `status-track` rows.
-- `steward doctor` lists each alias with its overview issue number and last write time; a missing overview before the first `steward run` is informational.
+- `steward doctor` lists each alias with its overview issue number and last write time; a missing overview before the first `steward run` is informational. When a webhook is configured it also prints the format and events (never the URL) and warns about failed webhook events.
+- `steward status` prints the webhook format/events and recent failed webhook events when configured; `--json` includes the same without the URL.
 
 ## 9. Rollout
 
@@ -236,7 +272,7 @@ Status repositories hold no secrets: bodies contain repository URLs, ticket kind
 | 0 | configuration and validation, `is_status_repo`, status-repository exclusion in scanners, daemon loops, doctor and the proxy check, Migration 3, `errors_by_repo`, fingerprint and renderer, `steward status` (no writes) | unit tests; `steward status` output reviewed by the owner |
 | 1 | status pass, overview create/update with `status-report` validation, sequence idempotency, interval deferral, marker-bound recovery | in CI, a disposable status repository receives exactly one rewrite per state change, none while idle, and none while a ticket is `needs_human` |
 | 2 | tracking issues with open/close/human-close states and recovery | in CI, a `needs_human` ticket opens one tracking issue, a reset closes it, a human-closed issue is not reopened, and a crash between create and commit adopts the existing issue |
-| 3 | deferred: chat webhook as a second sink | a separate revision with its own egress allowlist decision |
+| 3 | chat webhook as a second sink (Revision 8): optional `status_reports.<alias>.webhook` (`url`, `format`, `events`), Migration 4 `status_webhook_events`, payload built from trusted identifiers, at-most-once delivery, fail-closed sanitization | unit tests with a mock transport; in CI, the Gitea live-provider leg delivers to a loopback sink and observes one message per state change, none while idle, track open/close messages, and no secret in any payload |
 
 ## 10. Acceptance tests
 
@@ -271,18 +307,21 @@ Status repositories hold no secrets: bodies contain repository URLs, ticket kind
 22e. An issue created and closed by a human before local completion is adopted, not recreated; an incomplete listing fails closed.
 22f. An overview for a busy alias stays within the body budget and names the overflow counts; the Uncovered section never appears in the issue body.
 22. The three adapters implement the three methods; contract tests cover pull-request marking on GitHub and Gitea, idempotent close, and `ProviderAuthError` / `ProviderRateLimitError` / `ProviderError(404)`.
+23. Webhook config validation: unknown webhook fields, unknown format, empty/unknown events, non-loopback http, embedded credentials, fragment and over-long URLs are rejected; an unreferenced `env:` variable fails at load; a literal URL warns and is resolved.
+24. Webhook delivery: one message per state change (overview fingerprint, track open, track close), none while idle, none for `closed_by_human`; `events` filtering is honored; `slack` and `json` payload formats match §6.8; a 3xx or 5xx response is recorded as failed without following redirects and is never retried; the webhook URL and other secrets never appear in payloads, stored errors or CLI output.
+25. The webhook URL is treated as a secret in `validate_write`, `Publisher`, tracking content redaction and doctor/status output; a payload attempt to include it fails closed before any HTTP request.
 
 ## 11. Open questions
 
 1. **Pinning the overview issue**: only GitHub exposes a pin API; This revision leaves pinning to the operator.
 2. **Non-retryable `failed` tickets** are treated as needing human and are included in tracking issues.
-3. **Chat sink**: the report is structured data, so the sink is an adapter behind the egress proxy allowlist; the allowlist decision is its own revision.
+3. **Chat sink**: resolved by Revision 8 — a daemon-side optional webhook with its own egress decision (§6.8), built from operator-trusted identifiers.
 
 ## 12. Documentation and implementation impact
 
 On approval, in one change set:
 
-- `docs/specs/2026-12-27-steward-design.md`: Revision 34 — §2 and §4 record the status-repository carve-out from worker-safety requirements; §4 gains `status_reports` and `repos[].status_report`; §9 validator gains the two operations and the status-repository exclusion; §10 links this spec; §11 records Migration 3.
+- `docs/specs/2026-12-27-steward-design.md`: Revision 34 (updated in Revision 36) — §2 and §4 record the status-repository carve-out from worker-safety requirements; §4 gains `status_reports` and `repos[].status_report`; §9 validator gains the two operations and the status-repository exclusion; §10 links this spec; §11 records Migration 3.
 - `AGENTS.md`: project structure and the status-repository rule.
 - `docs/plans/2026-12-27-steward-implementation.md`: one task for Phases 0–2.
 - `config/steward.example.yaml`: a commented `status_reports` block with one repository reference.
@@ -389,3 +428,13 @@ A fresh-model review found classes of issues the earlier rounds had not covered:
 - Close reasons are decided at claim time: `resolved` when the repository still references the alias, `reference removed` when it no longer does; a 404-marked row is `closed` with `close_reason = deleted`. Adapters raise `ProviderError` without a typed status code, so the 404 check accepts `exc.status_code == 404` or `404`/`not found` in the error text.
 - `validate_write(operation="status-track")` performs the ownership/marker check with `get_issue` whenever an issue number is already known (open with `payload.issue_number`, or close with the row's number); the first open performs no remote read.
 - `steward doctor` prints `status report <alias>: overview issue #<n>, last written <ts>` or `no overview issue yet (informational)`, and warns `ticket <work key> (<status>) is orphaned on status repository` for non-status tickets left on a status repository.
+
+## Appendix I — Webhook sink revision (Revision 8)
+
+Owner-approved Phase 3 addition: an optional chat webhook second sink for a status-report alias.
+
+- Config: `status_reports.<alias>.webhook` with `url` (secret reference), `format` (`slack` default or `json`) and `events` (subset of `overview`, `track_open`, `track_close`, default all). Absent `webhook` keeps earlier behaviour unchanged.
+- Egress decision: daemon-side POST only to the exact configured URL; workers gain no route, proxy token or secret. Non-loopback hosts require https; userinfo/fragment rejected; redirects disabled; 10 s timeout; response body capped at 16 KiB and discarded.
+- Delivery semantics: at-most-once per state-derived event key in Migration 4 `status_webhook_events` (`claimed` before the POST, then `delivered`/`failed`); single attempt, no retry; failures never affect the status pass; `closed_by_human` sends no event.
+- Sanitization: payloads contain only operator-trusted identifiers/counts (no titles or reasons); assembled JSON passes `prepare_outbound_text` and `detect_secrets` including the webhook URL as a secret; the URL is never stored, logged, or returned by `steward status`/`steward doctor`.
+- Acceptance: unit tests cover config validation, payload formats, event filtering, dedupe, redirects/errors and secret handling; the Gitea live-provider CI leg delivers to a loopback HTTP sink and asserts overview/track_open/track_close events, idle silence, and no secret leakage.

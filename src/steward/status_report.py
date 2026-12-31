@@ -409,3 +409,97 @@ def uncovered_repositories(config, alias: str) -> list[str]:
         for repo in config.repos
         if not repo.is_status_repo and not repo.status_report and repo.provider == entry.provider
     )
+
+
+WEBHOOK_EVENTS = ("overview", "track_open", "track_close")
+
+
+def _escape_slack(text: str) -> str:
+    escaped = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    for mention in ("@channel", "@here", "@everyone"):
+        escaped = escaped.replace(mention, mention.replace("@", "at "))
+    return escaped
+
+
+def build_status_webhook_payload(
+    event_type: str,
+    event_key: str,
+    *,
+    alias: str,
+    status_repo_key: str,
+    provider_type: str,
+    status_repo_url: str,
+    overview_issue_number: int | None,
+    data: Mapping[str, Any] | None = None,
+    ticket: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Trusted-identifiers-only webhook payload (spec 2026-12-31 §6.8)."""
+    payload: dict[str, Any] = {
+        "source": "steward",
+        "alias": alias,
+        "event": event_type,
+        "event_key": event_key,
+        "status_repository": status_repo_key,
+        "overview_issue": overview_issue_number,
+        "overview_url": (
+            _provider_link(status_repo_url, provider_type, int(overview_issue_number), is_cr=False)
+            if overview_issue_number is not None
+            else ""
+        ),
+    }
+    if event_type in {"overview", "track_open", "track_close"} and data is not None:
+        needs_human = list(data.get("needs_human") or [])
+        repos = list(data.get("repos") or [])
+        payload["repositories"] = len(repos)
+        payload["needs_human"] = len(needs_human)
+        payload["needs_human_repos"] = sorted(
+            {str(item.get("repo_key") or "") for item in needs_human if item.get("repo_key")}
+        )
+    if event_type in {"track_open", "track_close"} and ticket is not None:
+        issue_number = ticket.get("issue_number")
+        payload["ticket"] = {
+            "repo_key": str(ticket.get("repo_key") or ""),
+            "kind": str(ticket.get("kind") or ""),
+            "work_key": str(ticket.get("work_key") or ""),
+            "issue_number": issue_number,
+            "url": (
+                _provider_link(status_repo_url, provider_type, int(issue_number), is_cr=False)
+                if issue_number is not None
+                else ""
+            ),
+            "state": str(ticket.get("state") or ""),
+            "close_reason": str(ticket.get("close_reason") or ""),
+        }
+    return payload
+
+
+def format_status_webhook_request(payload: Mapping[str, Any], fmt: str) -> dict[str, Any]:
+    """Slack-compatible text or structured JSON body for one webhook event."""
+    if fmt == "json":
+        return dict(payload)
+    alias = _escape_slack(str(payload.get("alias") or ""))
+    event = str(payload.get("event") or "")
+    overview_url = str(payload.get("overview_url") or "")
+    if event == "overview":
+        needs = int(payload.get("needs_human") or 0)
+        repos = int(payload.get("repositories") or 0)
+        repo_keys = ", ".join(_escape_slack(str(k)) for k in payload.get("needs_human_repos") or [])
+        text = (
+            f"[Steward] {alias}: {needs} item(s) need a human across {repos} repositor(y/ies)"
+            + (f" ({repo_keys})" if repo_keys else "")
+            + (f" — {overview_url}" if overview_url else "")
+        )
+    else:
+        ticket = payload.get("ticket") or {}
+        repo_key = _escape_slack(str(ticket.get("repo_key") or ""))
+        kind = _escape_slack(str(ticket.get("kind") or ""))
+        work_key = _escape_slack(str(ticket.get("work_key") or ""))
+        url = str(ticket.get("url") or "")
+        if event == "track_open":
+            text = f"[Steward] {alias}: needs human — {repo_key} {kind} {work_key}"
+        else:
+            reason = _escape_slack(str(ticket.get("close_reason") or "closed"))
+            text = f"[Steward] {alias}: closed ({reason}) — {repo_key} {kind} {work_key}"
+        if url:
+            text += f" ({url})"
+    return {"text": text}

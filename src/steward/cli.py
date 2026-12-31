@@ -168,6 +168,22 @@ def doctor_report(
                     messages.append(
                         f"status report {entry.alias}: no overview issue yet (informational)"
                     )
+                webhook = getattr(entry, "webhook", None)
+                if webhook is not None:
+                    messages.append(
+                        f"status report {entry.alias}: webhook configured "
+                        f"({webhook.format}; events: {', '.join(webhook.events)})"
+                    )
+                    try:
+                        events = store.list_status_webhook_events(entry.alias)
+                    except Exception:
+                        events = []
+                    failed = [event for event in events if event.get("status") == "failed"]
+                    for event in failed[:3]:
+                        warnings.append(
+                            f"status report {entry.alias}: webhook event {event.get('event_key')} "
+                            f"failed ({event.get('error') or event.get('http_status') or 'error'})"
+                        )
         all_observe_process = all(
             repo.mode == "observe" for repo in config.repos if not repo.is_status_repo
         ) and config.agent.sandbox == "process"
@@ -307,6 +323,14 @@ def cmd_status(args: argparse.Namespace) -> int:
                     data["uncovered"] = uncovered_repositories(config, alias)
                     state = store.get_status_report_state(alias) or {}
                     data["retired_issues"] = state.get("retired_issues") or []
+                    entry = config.status_report(alias)
+                    webhook = getattr(entry, "webhook", None) if entry is not None else None
+                    data["webhook"] = (
+                        {"format": webhook.format, "events": list(webhook.events)}
+                        if webhook is not None
+                        else None
+                    )
+                    data["webhook_events"] = store.list_status_webhook_events(alias)
                     data["orphaned_tracking_issues"] = [
                         {"alias": row["alias"], "ticket_work_key": row["ticket_work_key"], "issue_number": row.get("issue_number")}
                         for row in all_tracks
@@ -328,6 +352,18 @@ def cmd_status(args: argparse.Namespace) -> int:
                 retired = state.get("retired_issues") or []
                 if retired:
                     print("retired issues (manual cleanup): " + ", ".join(f"#{n}" for n in retired))
+                entry = config.status_report(alias)
+                webhook = getattr(entry, "webhook", None) if entry is not None else None
+                if webhook is not None:
+                    print(
+                        f"webhook: {webhook.format} (events: {', '.join(webhook.events)})"
+                    )
+                    for event in store.list_status_webhook_events(alias):
+                        if event.get("status") == "failed":
+                            reason = event.get("error") or (
+                                f"HTTP {event.get('http_status')}" if event.get("http_status") else "error"
+                            )
+                            print(f"webhook delivery failed: {event.get('event_key')} ({reason})")
             if orphan_aliases:
                 print("orphaned tracking issues (alias not configured; manual cleanup):")
                 for row in all_tracks:

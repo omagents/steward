@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import re
 import tempfile
@@ -205,6 +206,10 @@ class Publisher:
             storage = getattr(cfg, "storage", None)
             if storage is not None and getattr(storage, "postgres_dsn", None):
                 values.add(str(storage.postgres_dsn))
+            for entry in getattr(cfg, "status_reports", ()) or ():
+                webhook = getattr(entry, "webhook", None)
+                if webhook is not None and getattr(webhook, "url", None):
+                    values.add(str(webhook.url))
         return sorted(values)
 
     @property
@@ -2018,6 +2023,84 @@ class Publisher:
             return PublishResult(PublishOutcome.needs_human, "unknown status-track operation")
         except Exception as exc:
             return self._classify_exception(exc, checkpointed=False)
+
+
+    # ------------------------------------------------------------------ status webhook
+
+    def send_status_webhook(
+        self,
+        *,
+        alias: str,
+        event_key: str,
+        event_type: str,
+        payload: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Deliver one status webhook event at most once (spec 2026-12-31 §6.8).
+
+        Returns {"ok": bool, "http_status": int | None, "error": str | None}; the
+        URL and any configured secret never appear in the returned error.
+        """
+        import httpx as _httpx
+
+        def _finish(ok: bool, http_status: int | None, error: str | None) -> dict[str, Any]:
+            try:
+                self.store.finish_status_webhook_event(
+                    alias, event_key, delivered=ok, http_status=http_status, error=error
+                )
+            except Exception:
+                pass
+            return {"ok": ok, "http_status": http_status, "error": error}
+
+        status_cfg = self.config.status_report(alias) if hasattr(self.config, "status_report") else None
+        webhook = getattr(status_cfg, "webhook", None) if status_cfg is not None else None
+        if webhook is None:
+            return _finish(False, None, "webhook not configured")
+        try:
+            from steward.status_report import format_status_webhook_request
+
+            request_obj = format_status_webhook_request(payload, webhook.format)
+            body = json.dumps(request_obj, ensure_ascii=False, separators=(",", ":"))
+            validation = validate_write(
+                ValidationContext(
+                    operation="status-webhook",
+                    provider=self.provider,
+                    repo=self.repo,
+                    ref=self.ref,
+                    store=self.store,
+                    config=self.config,
+                    outbound_texts={"body": body},
+                    status_alias=alias,
+                    status_event=event_type,
+                )
+            )
+            if not validation.ok:
+                return _finish(False, None, "; ".join(validation.reasons)[:300])
+            final_body = self._sanitize_text(body)
+        except Exception as exc:
+            return _finish(False, None, type(exc).__name__)
+        http_status: int | None = None
+        error: str | None = None
+        try:
+            with _httpx.Client(timeout=10.0, follow_redirects=False) as client:
+                with client.stream(
+                    "POST",
+                    webhook.url,
+                    content=final_body.encode("utf-8"),
+                    headers={"Content-Type": "application/json", "User-Agent": "steward"},
+                ) as response:
+                    http_status = response.status_code
+                    read = 0
+                    for chunk in response.iter_bytes():
+                        read += len(chunk)
+                        if read >= 16384:
+                            break
+            if http_status is not None and 300 <= http_status < 400:
+                error = f"redirect not followed (HTTP {http_status})"
+            elif http_status is None or not (200 <= http_status < 300):
+                error = f"HTTP {http_status}"
+        except Exception as exc:
+            error = type(exc).__name__
+        return _finish(error is None, http_status, error)
 
 
 def _iso_from_epoch(epoch: float) -> str:
