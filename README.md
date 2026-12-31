@@ -40,7 +40,7 @@ Steward is distributed as **one container image**, `ghcr.io/omagents/steward`, t
 
 ### 2. Image
 
-`ghcr.io/omagents/steward`: `:canary` tracks `main` and is published on every push (latest release `v0.3.0` published); a release (git tag `v*`) publishes `:<version>` and `:latest` together with the chart `ghcr.io/omagents/charts/steward:<version>`, and the chart is built only on release. In production, pin `agent.image` — the worker image, the same artifact as the daemon — by digest: `ghcr.io/omagents/steward@sha256:...`.
+`ghcr.io/omagents/steward`: `:canary` tracks `main` and is published on every push (latest release `v0.3.1` published); a release (git tag `v*`) publishes `:<version>` and `:latest` together with the chart `ghcr.io/omagents/charts/steward:<version>`, and the chart is built only on release. In production, pin `agent.image` — the worker image, the same artifact as the daemon — by digest: `ghcr.io/omagents/steward@sha256:...`.
 
 ### 3. One-line installer (docker compose)
 
@@ -227,7 +227,7 @@ repos:
 
 ## Status
 
-The MVP runtime is implemented in this repository and verified by CI on every push: unit/contract tests on Python 3.12 and 3.13 with PostgreSQL, a real rootless-podman sandbox test with the delivery image, live-provider E2E against disposable Gitea 1.22.6 and GitLab CE 17.5.2, and a kind-based Helm chart E2E. Deployment is supported **only** through the Helm chart or docker compose (no systemd unit; `pip install` is a developer workflow). Production `draft-pr` writes still require the adversarial acceptance suite and the pilot go/no-go checklist (`docs/runbooks/pilot-openstor.md`). Release `v0.3.0` is the latest published release (`v0.1.0` was the first); `:latest` follows releases and `:canary` tracks `main`.
+The MVP runtime is implemented in this repository and verified by CI on every push: unit/contract tests on Python 3.12 and 3.13 with PostgreSQL, a real rootless-podman sandbox test with the delivery image, live-provider E2E against disposable Gitea 1.22.6 and GitLab CE 17.5.2, and a kind-based Helm chart E2E. Deployment is supported **only** through the Helm chart or docker compose (no systemd unit; `pip install` is a developer workflow). Production `draft-pr` writes still require the adversarial acceptance suite and the pilot go/no-go checklist (`docs/runbooks/pilot-openstor.md`). Release `v0.3.1` is the latest published release (`v0.1.0` was the first); `:latest` follows releases and `:canary` tracks `main`.
 
 ## License
 

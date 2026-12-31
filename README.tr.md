@@ -40,7 +40,7 @@ Steward, güvenilir daemon (Python 3.12 + steward + rootless Podman + Git, uid 1
 
 ### 2. İmaj
 
-`ghcr.io/omagents/steward`: `:canary` `main` dalını izler ve her push'ta yayımlanır (en son sürüm `v0.3.0` yayımlandı). Bir sürüm (git etiketi `v*`) `:<version>` ve `:latest` imajlarını ve `ghcr.io/omagents/charts/steward:<version>` chart'ını yayımlar; chart yalnızca sürümde oluşturulur. Üretimde `agent.image` (worker imajı; daemon ile aynı artefakt) digest ile sabitlenir: `ghcr.io/omagents/steward@sha256:...`.
+`ghcr.io/omagents/steward`: `:canary` `main` dalını izler ve her push'ta yayımlanır (en son sürüm `v0.3.1` yayımlandı). Bir sürüm (git etiketi `v*`) `:<version>` ve `:latest` imajlarını ve `ghcr.io/omagents/charts/steward:<version>` chart'ını yayımlar; chart yalnızca sürümde oluşturulur. Üretimde `agent.image` (worker imajı; daemon ile aynı artefakt) digest ile sabitlenir: `ghcr.io/omagents/steward@sha256:...`.
 
 ### 3. Tek satır kurulum (docker compose)
 
@@ -227,7 +227,7 @@ repos:
 
 ## Durum
 
-MVP çalışma zamanı bu depoda uygulanmıştır ve her push'ta CI ile doğrulanır: Python 3.12 ve 3.13 üzerinde PostgreSQL ile birim/sözleşme testleri, dağıtım imajıyla gerçek bir rootless-podman sandbox testi, tek kullanımlık Gitea 1.22.6 ve GitLab CE 17.5.2 üzerinde gerçek sağlayıcı E2E'si ve kind tabanlı bir Helm chart E2E'si. Dağıtım **yalnızca** Helm chart veya docker compose aracılığıyla desteklenir (systemd unit yoktur; `pip install` bir geliştirici iş akışıdır). Üretim `draft-pr` yazmaları hâlâ saldırgan kabul test paketini ve pilot go/no-go kontrol listesini (`docs/runbooks/pilot-openstor.md`) geçmek zorundadır. En son yayımlanan sürüm `v0.3.0`'dır (ilk sürüm `v0.1.0`); `:latest` sürümleri izler ve `:canary` `main` dalını izler.
+MVP çalışma zamanı bu depoda uygulanmıştır ve her push'ta CI ile doğrulanır: Python 3.12 ve 3.13 üzerinde PostgreSQL ile birim/sözleşme testleri, dağıtım imajıyla gerçek bir rootless-podman sandbox testi, tek kullanımlık Gitea 1.22.6 ve GitLab CE 17.5.2 üzerinde gerçek sağlayıcı E2E'si ve kind tabanlı bir Helm chart E2E'si. Dağıtım **yalnızca** Helm chart veya docker compose aracılığıyla desteklenir (systemd unit yoktur; `pip install` bir geliştirici iş akışıdır). Üretim `draft-pr` yazmaları hâlâ saldırgan kabul test paketini ve pilot go/no-go kontrol listesini (`docs/runbooks/pilot-openstor.md`) geçmek zorundadır. En son yayımlanan sürüm `v0.3.1`'dir (ilk sürüm `v0.1.0`); `:latest` sürümleri izler ve `:canary` `main` dalını izler.
 
 ## Lisans
 

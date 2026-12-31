@@ -55,3 +55,18 @@ Local gates on the release commit:
 - Website checks: `zola build`, `check_links.py`, `test_docs_examples.py` → OK.
 
 CI on `main` and the release workflow results are recorded in the release summary and the GitHub Release for `v0.3.0`.
+
+## Acceptance record — v0.3.1 (2026-12-31)
+
+Scope: worker runtime hardening found by the real kimi-flash Gitea rehearsal (parent spec Revision 37).
+
+Local gates on the release commit:
+
+- SQLite offline suite: `371 passed, 4 skipped` (includes 25 sandbox/worker tests and 4 worker-output tests).
+- PostgreSQL 16 (disposable container, cleaned up): `375 passed`.
+- Delivery image rebuilt from `containers/Containerfile`; both roles smoke-tested; `/run/steward` verified inside the image.
+- Real rootless Podman integration: `2 passed` (sandbox isolation/extraction + worker ACL write test).
+- Helm: `helm lint charts/steward` clean; `helm template -f tests/e2e/ci/kind-values.yaml` renders.
+- Real Gitea 1.22.6 + kimi-flash rehearsal (disposable, cleaned up): issue → Draft PR with correct diff, `test` status → Ready transition, structured review comment, and reply flow all succeeded; details in `docs/runbooks/pilot-openstor.md` §10.
+
+CI on `main` and the release workflow results are recorded in the release summary and the GitHub Release for `v0.3.1`.

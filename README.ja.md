@@ -40,7 +40,7 @@ Steward は**単一のコンテナイメージ** `ghcr.io/omagents/steward` と�
 
 ### 2. イメージ
 
-`ghcr.io/omagents/steward`: `:canary` は `main` を追跡し、push のたびに公開されます（最新リリース `v0.3.0` を公開済み）。リリース（git tag `v*`）では `:<version>` と `:latest`、および chart `ghcr.io/omagents/charts/steward:<version>` が公開され、chart がビルドされるのはリリース時のみです。本番環境では `agent.image`（worker イメージ。daemon と同じアーティファクト）を digest で固定します: `ghcr.io/omagents/steward@sha256:...`。
+`ghcr.io/omagents/steward`: `:canary` は `main` を追跡し、push のたびに公開されます（最新リリース `v0.3.1` を公開済み）。リリース（git tag `v*`）では `:<version>` と `:latest`、および chart `ghcr.io/omagents/charts/steward:<version>` が公開され、chart がビルドされるのはリリース時のみです。本番環境では `agent.image`（worker イメージ。daemon と同じアーティファクト）を digest で固定します: `ghcr.io/omagents/steward@sha256:...`。
 
 ### 3. ワンラインインストーラー（docker compose）
 
@@ -227,7 +227,7 @@ repos:
 
 ## ステータス
 
-MVP ランタイムは本リポジトリに実装されており、push のたびに CI で検証されています。Python 3.12 と 3.13 で PostgreSQL を使ったユニット/契約テスト、配布イメージを使った実際の rootless-podman サンドボックステスト、使い捨ての Gitea 1.22.6 と GitLab CE 17.5.2 に対する実際のプロバイダー E2E、kind ベースの Helm chart E2E です。デプロイは Helm chart または docker compose の**み**でサポートされます（systemd unit はありません。`pip install` は開発者ワークフローです）。本番の `draft-pr` 書き込みには、敵対的受入テストスイートとパイロット go/no-go チェックリスト（`docs/runbooks/pilot-openstor.md`）の通過が引き続き必要です。最新の公開リリースは `v0.3.0` です（最初のリリースは `v0.1.0`）。`:latest` はリリースに追従し、`:canary` は `main` を追跡します。
+MVP ランタイムは本リポジトリに実装されており、push のたびに CI で検証されています。Python 3.12 と 3.13 で PostgreSQL を使ったユニット/契約テスト、配布イメージを使った実際の rootless-podman サンドボックステスト、使い捨ての Gitea 1.22.6 と GitLab CE 17.5.2 に対する実際のプロバイダー E2E、kind ベースの Helm chart E2E です。デプロイは Helm chart または docker compose の**み**でサポートされます（systemd unit はありません。`pip install` は開発者ワークフローです）。本番の `draft-pr` 書き込みには、敵対的受入テストスイートとパイロット go/no-go チェックリスト（`docs/runbooks/pilot-openstor.md`）の通過が引き続き必要です。最新の公開リリースは `v0.3.1` です（最初のリリースは `v0.1.0`）。`:latest` はリリースに追従し、`:canary` は `main` を追跡します。
 
 ## ライセンス
 

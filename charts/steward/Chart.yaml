@@ -3,8 +3,8 @@ name: steward
 description: OmAgents Steward — self-hosted repository maintenance agent (daemon + worker image)
 type: application
 # `version` is set by the release workflow (helm package --version); appVersion tracks the image tag.
-version: 0.3.0
-appVersion: "0.3.0"
+version: 0.3.1
+appVersion: "0.3.1"
 keywords: [github, gitea, gitlab, maintenance, agent]
 home: https://github.com/omagents/steward
 sources: [https://github.com/omagents/steward]
