@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-31
+
 ### Added
 
 - Delivery packaging (design spec Revision 33, deployment model B): the single image `ghcr.io/omagents/steward` (`containers/Containerfile`) that serves both the daemon (Python 3.12 + steward + rootless Podman, uid 10001) and the untrusted worker (Node + Pi + Git + `socat` + the `steward-forwarder` entrypoint); the Helm chart `charts/steward` (published on release as `oci://ghcr.io/omagents/charts/steward:<version>`); and `deploy/compose/docker-compose.yaml`. Both request the option-B security context required for nested rootless Podman inside the daemon container (`runAsNonRoot` uid/gid 10001, `allowPrivilegeEscalation: true`, `seccompProfile: Unconfined`, `capabilities.add: [SYS_ADMIN]`; compose also mounts `/dev/fuse`).
