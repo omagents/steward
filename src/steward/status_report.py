@@ -32,28 +32,8 @@ _MD_SPECIAL = re.compile(r"([\\`*_{}\[\]()#+\-.!|>])")
 
 
 def ticket_is_current(store: Store, ticket: Ticket) -> bool:
-    """True when ``ticket`` is current under the store's own generation rules.
-
-    * Status tickets never need a human for reporting purposes.
-    * A CR-bound ticket is current on the CR generation only; its kind-level
-      ``reset_generation`` is a copy of the CR generation. Parent kinds that
-      are not ``tracking_only`` must also match their kind watermark because
-      ``--reopen-closed-cr`` advances that one.
-    * A non-CR ticket is current on ``(kind, number or work_key)``.
-    """
-    if ticket.kind in STATUS_KINDS:
-        return False
-    if ticket.cr_number is not None:
-        cr_gen = store.current_reset_generation(ticket.repo_key, "cr", str(ticket.cr_number))
-        if ticket.cr_reset_generation != cr_gen:
-            return False
-        if not ticket.tracking_only and ticket.kind in PARENT_KINDS:
-            target = str(ticket.number or ticket.work_key)
-            if ticket.reset_generation != store.current_reset_generation(ticket.repo_key, ticket.kind, target):
-                return False
-        return True
-    target = str(ticket.number or ticket.work_key)
-    return ticket.reset_generation == store.current_reset_generation(ticket.repo_key, ticket.kind, target)
+    """Delegate to the store's single currency implementation (spec 2026-12-31 §6.2)."""
+    return store.ticket_is_current(ticket)
 
 
 def needs_human_now(store: Store, ticket: Ticket) -> bool:
@@ -408,6 +388,7 @@ def build_alias_report(config, store: Store, alias: str, *, now: float | None = 
                 "number": e.number,
                 "reason": e.reason,
                 "link": e.link,
+                "tracking_only": bool(e.tracking_only),
             }
             for e in entries
             if e.kind not in STATUS_KINDS

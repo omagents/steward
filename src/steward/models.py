@@ -29,6 +29,7 @@ class Issue:
     updated_at: str = ""
     last_edited_at: str | None = None
     last_editor: str | None = None
+    is_pull_request: bool = False
 
 
 @dataclass(frozen=True)

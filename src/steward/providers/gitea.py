@@ -224,8 +224,10 @@ class GiteaProvider(SCMProvider):
     def get_default_branch(self, repo: RepoRef) -> str:
         return str(self.get_repo(repo).get("default_branch") or "main")
 
-    def list_open_issues(self, repo: RepoRef, *, label: str | None = None) -> list[Issue]:
-        params: dict[str, Any] = {"state": "open", "type": "issues"}
+    def list_open_issues(
+        self, repo: RepoRef, *, label: str | None = None, state: str = "open"
+    ) -> list[Issue]:
+        params: dict[str, Any] = {"state": "open" if state == "open" else "all", "type": "issues"}
         if label:
             params["labels"] = label
         raw = self._paginate_items(f"{self._repo_path(repo)}/issues", params=params)
@@ -239,7 +241,25 @@ class GiteaProvider(SCMProvider):
         return issues
 
     def get_issue(self, repo: RepoRef, number: int) -> Issue:
-        return self._issue_from_json(self._request("GET", f"{self._repo_path(repo)}/issues/{number}").json())
+        data = self._request("GET", f"{self._repo_path(repo)}/issues/{number}").json()
+        issue = self._issue_from_json(data)
+        if isinstance(data, dict) and data.get("pull_request") is not None:
+            from dataclasses import replace as _replace
+
+            issue = _replace(issue, is_pull_request=True)
+        return issue
+
+    def create_issue(self, repo: RepoRef, *, title: str, body: str) -> Issue:
+        data = self._request(
+            "POST", f"{self._repo_path(repo)}/issues", json={"title": title, "body": body}
+        ).json()
+        return self._issue_from_json(data)
+
+    def update_issue_body(self, repo: RepoRef, number: int, body: str) -> None:
+        self._request("PATCH", f"{self._repo_path(repo)}/issues/{number}", json={"body": body})
+
+    def close_issue(self, repo: RepoRef, number: int) -> None:
+        self._request("PATCH", f"{self._repo_path(repo)}/issues/{number}", json={"state": "closed"})
 
     def _comment_from_json(self, data: dict[str, Any]) -> Comment:
         user = data.get("user") or {}

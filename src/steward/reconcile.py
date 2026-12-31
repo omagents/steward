@@ -309,6 +309,8 @@ def run_due_retry_wait(
     for ticket in store.list_tickets(status="retry_wait"):
         if kinds is not None and ticket.kind not in kinds and ticket.origin_kind not in kinds:
             continue
+        if ticket.kind in {"status-report", "status-track"}:
+            continue
         if ticket.next_retry_at is not None:
             due_ts = _parse_ts(ticket.next_retry_at)
             if due_ts is not None and due_ts > now_ts:

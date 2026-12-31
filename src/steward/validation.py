@@ -494,6 +494,121 @@ def validate_write(context: ValidationContext | Mapping[str, Any]) -> Validation
                 reasons.append("stale change request head")
             if ticket is not None and ticket.head_sha and ticket.head_sha != cr.head_sha:
                 reasons.append("stale dep-review ticket head")
+    elif operation == "status-report":
+        alias = (ticket.payload or {}).get("alias") if ticket is not None else None
+        if not getattr(repo, "is_status_repo", False):
+            reasons.append("target repository is not a status repository")
+        if getattr(repo, "mode", None) != "draft-pr":
+            reasons.append("status repository must be in draft-pr mode")
+        status_cfg = ctx.config.status_report(alias) if ctx.config is not None and isinstance(alias, str) else None
+        if status_cfg is None:
+            reasons.append("unknown status report alias")
+        if ticket is not None and (ticket.payload or {}).get("status_repo_key") != repo.key:
+            reasons.append("stale status repository binding")
+        if store is not None and isinstance(alias, str):
+            state = store.get_status_report_state(alias)
+            seq = (ticket.payload or {}).get("seq") if ticket is not None else None
+            if state is None:
+                reasons.append("status report state missing")
+            elif state.get("write_sequence") != seq:
+                reasons.append("stale status report sequence")
+            if state is not None and status_cfg is not None and not (ticket.payload or {}).get("recovery"):
+                last = _parse_ts(state.get("last_written_at"))
+                now_ts = ctx.now if ctx.now is not None else __import__("time").time()
+                if last is not None and now_ts - last < status_cfg.min_interval_seconds:
+                    reasons.append("status report interval not elapsed")
+    elif operation == "status-track":
+        payload = (ticket.payload or {}) if ticket is not None else {}
+        alias = payload.get("alias")
+        if not getattr(repo, "is_status_repo", False):
+            reasons.append("target repository is not a status repository")
+        if getattr(repo, "mode", None) != "draft-pr":
+            reasons.append("status repository must be in draft-pr mode")
+        status_cfg = ctx.config.status_report(alias) if ctx.config is not None and isinstance(alias, str) else None
+        if status_cfg is None:
+            reasons.append("unknown status report alias")
+        if payload.get("status_repo_key") != repo.key:
+            reasons.append("stale status repository binding")
+        ticket_work_key = payload.get("ticket_work_key")
+        underlying = store.get(ticket_work_key) if store is not None and isinstance(ticket_work_key, str) else None
+        row = (
+            store.get_status_track_state(ticket_work_key, alias)
+            if store is not None and isinstance(ticket_work_key, str) and isinstance(alias, str)
+            else None
+        )
+        op = payload.get("operation")
+        if op == "open":
+            if underlying is None:
+                reasons.append("underlying ticket unavailable")
+            else:
+                under_repo = None
+                if ctx.config is not None and store is not None:
+                    for candidate in ctx.config.repos:
+                        if candidate.key == underlying.repo_key:
+                            under_repo = candidate
+                            break
+                if under_repo is None or under_repo.status_report != alias:
+                    reasons.append("underlying ticket repository is not reported by this alias")
+                if not (
+                    underlying.kind not in ("status-report", "status-track")
+                    and (
+                        underlying.status == "needs_human"
+                        or (underlying.status == "failed" and not underlying.retryable)
+                    )
+                    and store.ticket_is_current(underlying)
+                ):
+                    reasons.append("underlying ticket does not need a human")
+            if row is not None and row.get("state") in {"open", "closed_by_human"}:
+                reasons.append("tracking issue already open or dismissed")
+        elif op == "close":
+            if row is None or row.get("state") != "open":
+                reasons.append("no open tracking issue to close")
+            else:
+                repo_missing = underlying is None
+                references = False
+                if underlying is not None and ctx.config is not None:
+                    for candidate in ctx.config.repos:
+                        if candidate.key == underlying.repo_key:
+                            references = candidate.status_report == alias
+                            break
+                still_needy = False
+                if underlying is not None and store is not None:
+                    still_needy = (
+                        underlying.kind not in ("status-report", "status-track")
+                        and (
+                            underlying.status == "needs_human"
+                            or (underlying.status == "failed" and not underlying.retryable)
+                        )
+                        and store.ticket_is_current(underlying)
+                    )
+                if not repo_missing and references and still_needy:
+                    reasons.append("underlying ticket still needs a human")
+        else:
+            reasons.append("unknown status-track operation")
+        # Marker/ownership check when an issue number is already known.
+        known_number = None
+        if op == "open" and payload.get("issue_number") is not None:
+            known_number = int(payload["issue_number"])
+        elif op == "close" and row is not None and row.get("issue_number") is not None:
+            known_number = int(row["issue_number"])
+        if known_number is not None and ctx.provider is not None and ctx.ref is not None:
+            try:
+                tracked = ctx.provider.get_issue(ctx.ref, known_number)
+            except Exception:
+                reasons.append("tracking issue unavailable")
+            else:
+                try:
+                    bot = str(ctx.provider.check_auth().login or "")
+                except Exception:
+                    bot = ""
+                marker = f"steward:status-track ticket={payload.get('token')} alias={alias}"
+                if (
+                    not bot
+                    or str(tracked.author).casefold() != bot.casefold()
+                    or tracked.is_pull_request
+                    or marker not in (tracked.body or "")
+                ):
+                    reasons.append("tracking issue ownership check failed")
     elif operation == "retro":
         if ctx.patch is not None:
             reasons.extend(

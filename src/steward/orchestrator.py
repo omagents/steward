@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from steward.config import Config, ProviderConfig, RepoConfig
+from steward.config import repo_key_for
 from steward.dep_review import Classification, check_alignment, check_constraints, classify_change_request
 from steward.gitops import daemon_git_env
 from steward.maintenance import (
@@ -48,6 +49,7 @@ from steward.sandbox import (
     worker_container_name,
 )
 from steward.scan import ScanItem, ScanResult, build_repo_refs, resolve_provider, scan as run_scan
+from steward.status_report import build_alias_report, needs_human_now, sanitize_untrusted
 from steward.state import (
     PublishOutcome,
     RunSummary,
@@ -342,6 +344,8 @@ class StewardDaemon:
         for ticket in self.store.list_tickets(status="interrupted"):
             if kinds is not None and ticket.kind not in kinds and ticket.origin_kind not in kinds:
                 continue
+            if ticket.kind in self._STATUS_KINDS:
+                continue
             try:
                 repo = self.config.repo_by_key(ticket.repo_key)
             except Exception:
@@ -613,6 +617,8 @@ class StewardDaemon:
         for ticket in self.store.list_tickets(status="retry_wait"):
             if ticket.checkpoint != "recovery_finalize":
                 continue
+            if ticket.kind in self._STATUS_KINDS:
+                continue
             if kinds is not None and ticket.kind not in kinds and ticket.origin_kind not in kinds:
                 continue
             if ticket.next_retry_at:
@@ -748,6 +754,9 @@ class StewardDaemon:
         errors: list[str] = []
         for ticket in self.store.list_tickets():
             if not ticket.notification_pending:
+                continue
+            if ticket.kind in self._STATUS_KINDS:
+                self.store.update_cas(replace(ticket, notification_pending=False), ticket.status)
                 continue
             if ticket.kind == "dep-review":
                 # dep-review never adds or removes labels (spec §6.3); a stale
@@ -1481,6 +1490,7 @@ class StewardDaemon:
                             )
                         ) or existing
                     items_to_run.append((item, existing, True))
+            scan_result = ScanResult()
             if kinds is None or scan_kinds:
                 scan_result = self.scan(kinds=scan_kinds)
                 summary.scanned += len(scan_result.items)
@@ -1551,11 +1561,308 @@ class StewardDaemon:
                         replace(self.store.get(ticket.work_key) or latest, status="superseded")
                     )
             self._discover_security_and_janitor(summary, kinds=kinds)
+            if kinds is None and getattr(self.config, "status_reports", None):
+                self._run_status_reports(scan_result, summary, now=now)
             return summary
         finally:
             if self._lock is not None:
                 self._lock.release()
                 self._lock = None
+
+    _STATUS_KINDS = frozenset({"status-report", "status-track"})
+
+    @staticmethod
+    def _status_due(value: str | None, now: float) -> bool:
+        if not value:
+            return True
+        try:
+            return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp() <= now
+        except ValueError:
+            return True
+
+    def _finish_status_ticket(self, ticket: Ticket, result: PublishResult, summary: RunSummary) -> None:
+        outcome = str(getattr(result.outcome, "value", result.outcome))
+        current = self.store.get(ticket.work_key) or ticket
+        if outcome == "done":
+            summary.completed += 1
+            if current.status != "done":
+                self.store.update_cas(replace(current, status="done"), current.status)
+            return
+        if outcome == "needs_human":
+            summary.needs_human += 1
+            self.store.update_cas(
+                replace(current, status="needs_human", notification_pending=False), current.status
+            )
+            summary.errors.append(f"{ticket.work_key}: {getattr(result, 'reason', '')}")
+            return
+        if outcome in {"interrupted", "retry_wait"}:
+            retry_at = current.next_retry_at
+            if outcome == "interrupted" or not retry_at:
+                retry_after = getattr(result, "retry_after_seconds", None) or 30
+                retry_at = _iso_time(time.time() + max(5, int(retry_after)))
+            self.store.update_cas(
+                replace(current, status="retry_wait", next_retry_at=retry_at), current.status
+            )
+            return
+        if outcome == "superseded":
+            self.store.update_cas(replace(current, status="superseded"), current.status)
+            return
+        self.store.update_cas(replace(current, status="needs_human"), current.status)
+        summary.needs_human += 1
+
+    def _recover_status_tickets(
+        self, alias: str, status_repo_key: str, publisher: Any
+    ) -> None:
+        """Resume interrupted/retry-due status tickets for one alias (spec §6.1)."""
+        now = time.time()
+        for ticket in self.store.list_tickets(repo_key=status_repo_key):
+            if ticket.kind not in self._STATUS_KINDS:
+                continue
+            if (ticket.payload or {}).get("alias") != alias:
+                continue
+            if ticket.status == "interrupted" or (
+                ticket.status == "retry_wait" and self._status_due(ticket.next_retry_at, now)
+            ):
+                payload = dict(ticket.payload or {})
+                payload["recovery"] = True
+                resumed = replace(ticket, status="running", payload=payload)
+                self.store.update_cas(resumed, ticket.status)
+                if ticket.kind == "status-report":
+                    result = publisher.finalize_status_report(resumed)
+                else:
+                    result = publisher.finalize_status_track(resumed)
+                outcome = str(getattr(result.outcome, "value", result.outcome))
+                if outcome != "done":
+                    self.store.update_cas(replace(resumed, status=ticket.status), "running")
+
+    def _record_scan_state(
+        self, alias: str, scan_result: ScanResult | None, stamp: float
+    ) -> None:
+        now_iso = _iso_time(stamp)
+        for repo in self.config.repos:
+            if repo.status_report != alias or repo.is_status_repo:
+                continue
+            errors = None
+            if scan_result is not None and repo.key in scan_result.errors_by_repo:
+                errors = scan_result.errors_by_repo.get(repo.key) or None
+            prior = self.store.get_repo_scan_state(repo.key) or {}
+            self.store.set_repo_scan_state(
+                repo.key,
+                last_scan_at=now_iso,
+                last_ok_at=(prior.get("last_ok_at") or now_iso) if not errors else prior.get("last_ok_at"),
+                last_error="; ".join(errors) if errors else None,
+            )
+
+    def _tracking_content(self, alias: str, item: dict[str, Any]) -> tuple[str, str]:
+        secrets = [
+            secret
+            for provider in self.config.providers
+            for secret in (provider.token, provider.private_key)
+            if secret
+        ]
+        if self.config.egress_proxy.model_upstream_token:
+            secrets.append(self.config.egress_proxy.model_upstream_token)
+        entry = self.config.status_report(alias)
+        provider_type = self.config.provider_by_name(entry.provider).type if entry else "github"
+        reason_raw = str(item.get("reason") or "").strip() or "not recorded"
+        reason = sanitize_untrusted(
+            reason_raw,
+            secrets=secrets,
+            provider_type=provider_type,
+            max_chars=600,
+        )
+        repo_key = str(item.get("repo_key") or "")
+        kind = str(item.get("kind") or "")
+        number = item.get("number")
+        work_key = str(item.get("work_key") or "")
+        label = f"#{number}" if number else work_key
+        title = f"[needs human] {repo_key} {kind} {label}: {reason}"[:200]
+        link = str(item.get("link") or "")
+        body = reason + "\n"
+        if link:
+            body += f"\n{link}\n"
+        return title, body
+
+    def _ticket_repo_references_alias(self, repo_key: str, alias: str) -> bool:
+        try:
+            repo = self.config.repo_by_key(repo_key)
+        except Exception:
+            return False
+        return bool(repo.status_report == alias)
+
+    def _run_status_tracks(
+        self,
+        entry: Any,
+        status_repo_key: str,
+        provider: Any,
+        publisher: Any,
+        data: dict[str, Any],
+        summary: RunSummary,
+        stamp: float,
+    ) -> None:
+        alias = entry.alias
+        needy = {str(item["work_key"]): item for item in data.get("needs_human", [])}
+        rows = {str(r["ticket_work_key"]): r for r in self.store.list_status_track_state(alias)}
+        for work_key in sorted(needy):
+            if needy[work_key].get("tracking_only"):
+                # Derivative ci-wait state: listed in the overview, never tracked.
+                continue
+            row = rows.get(work_key)
+            if row is not None and row.get("state") in {"open", "closed_by_human"}:
+                continue
+            token = hashlib.sha256(work_key.encode("utf-8")).hexdigest()[:16]
+            title, body = self._tracking_content(alias, needy[work_key])
+            claimed = self.store.claim_status_track(
+                ticket_work_key=work_key,
+                alias=alias,
+                status_repo_key=status_repo_key,
+                provider=entry.provider,
+                token=token,
+                operation="open",
+                title=title,
+                body=body,
+            )
+            if claimed is not None:
+                result = publisher.finalize_status_track(claimed)
+                self._finish_status_ticket(claimed, result, summary)
+        rows = {str(r["ticket_work_key"]): r for r in self.store.list_status_track_state(alias)}
+        for work_key in sorted(rows):
+            row = rows[work_key]
+            if row.get("state") != "open" or work_key in needy:
+                continue
+            underlying = self.store.get(work_key)
+            if (
+                underlying is not None
+                and underlying.kind not in self._STATUS_KINDS
+                and needs_human_now(self.store, underlying)
+                and self._ticket_repo_references_alias(underlying.repo_key, alias)
+            ):
+                continue
+            token = str(row.get("token") or hashlib.sha256(work_key.encode("utf-8")).hexdigest()[:16])
+            reason = "reference removed" if underlying is None or not self._ticket_repo_references_alias(
+                underlying.repo_key, alias
+            ) else "resolved"
+            claimed = self.store.claim_status_track(
+                ticket_work_key=work_key,
+                alias=alias,
+                status_repo_key=status_repo_key,
+                provider=entry.provider,
+                token=token,
+                operation="close",
+                close_reason=reason,
+            )
+            if claimed is not None:
+                result = publisher.finalize_status_track(claimed)
+                self._finish_status_ticket(claimed, result, summary)
+        # Human-close detection, throttled to min_interval_seconds.
+        state = self.store.get_status_report_state(alias) or {}
+        last_check = state.get("last_human_close_check_at")
+        due = True
+        if last_check:
+            try:
+                due = (
+                    stamp - datetime.fromisoformat(str(last_check).replace("Z", "+00:00")).timestamp()
+                    >= entry.min_interval_seconds
+                )
+            except ValueError:
+                due = True
+        if not due:
+            return
+        try:
+            bot_login = str(provider.check_auth().login or "")
+        except Exception:
+            bot_login = ""
+        rows = {str(r["ticket_work_key"]): r for r in self.store.list_status_track_state(alias)}
+        for work_key in sorted(rows):
+            row = rows[work_key]
+            if row.get("state") != "open" or row.get("issue_number") is None:
+                continue
+            underlying = self.store.get(work_key)
+            if underlying is None or not needs_human_now(self.store, underlying):
+                continue
+            try:
+                issue = provider.get_issue(self.refs[status_repo_key], int(row["issue_number"]))
+            except Exception as exc:
+                message = str(exc).lower()
+                if getattr(exc, "status_code", None) == 404 or "404" in message or "not found" in message:
+                    self.store.mark_track_closed(work_key, alias, state="closed", reason="deleted")
+                continue
+            token = str(row.get("token") or "")
+            marker_ok = f"steward:status-track ticket={token} alias={alias}" in (issue.body or "")
+            owned = (
+                bool(bot_login)
+                and str(issue.author).casefold() == bot_login.casefold()
+                and not issue.is_pull_request
+                and marker_ok
+            )
+            if not owned:
+                continue
+            if str(getattr(issue, "state", "open") or "open").lower() in {"open", "opened"}:
+                continue
+            self.store.mark_track_closed(
+                work_key, alias, state="closed_by_human", reason="closed by human on status repository"
+            )
+        self.store.set_human_close_check_at(alias, _iso_time(stamp))
+
+    def _run_status_reports(
+        self,
+        scan_result: ScanResult | None,
+        summary: RunSummary,
+        *,
+        now: float | None = None,
+    ) -> None:
+        """Status pass: one alias at a time, inside the run's single-writer lock."""
+        config = self.config
+        entries = getattr(config, "status_reports", None) or []
+        if not entries:
+            return
+        stamp = time.time() if now is None else now
+        for entry in entries:
+            alias = entry.alias
+            try:
+                status_repo_key = repo_key_for(entry.provider, entry.repo)
+                status_repo = config.repo_by_key(status_repo_key)
+            except Exception as exc:
+                summary.errors.append(f"status report {alias}: {type(exc).__name__}: {exc}")
+                continue
+            if status_repo.mode != "draft-pr" or not status_repo.is_status_repo:
+                continue
+            try:
+                provider = self._provider(status_repo)
+                publisher = self._publisher(status_repo, provider, self.refs[status_repo_key])
+                self.store.retarget_status_alias(alias, status_repo_key)
+                self._recover_status_tickets(alias, status_repo_key, publisher)
+                self._record_scan_state(alias, scan_result, stamp)
+                fingerprint, body, data = build_alias_report(config, self.store, alias, now=stamp)
+                state = self.store.get_status_report_state(alias) or {}
+                if state.get("last_written_fingerprint") != fingerprint:
+                    last = state.get("last_written_at")
+                    interval_ok = True
+                    if last:
+                        try:
+                            interval_ok = (
+                                stamp - datetime.fromisoformat(str(last).replace("Z", "+00:00")).timestamp()
+                                >= entry.min_interval_seconds
+                            )
+                        except ValueError:
+                            interval_ok = True
+                    if interval_ok:
+                        ticket = self.store.claim_status_report(
+                            alias=alias,
+                            status_repo_key=status_repo_key,
+                            provider=entry.provider,
+                            fingerprint=fingerprint,
+                            snapshot=body,
+                            now=stamp,
+                        )
+                        if ticket is not None:
+                            result = publisher.finalize_status_report(ticket)
+                            self._finish_status_ticket(ticket, result, summary)
+                self._run_status_tracks(
+                    entry, status_repo_key, provider, publisher, data, summary, stamp
+                )
+            except Exception as exc:
+                summary.errors.append(f"status report {alias}: {type(exc).__name__}: {exc}")
 
     def _publisher_for_ticket_factory(self) -> Any:
         class _PublisherProxy:

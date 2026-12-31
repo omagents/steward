@@ -83,6 +83,7 @@ def doctor_report(
         except Exception as exc:
             return 1, [f"storage error: {exc}"]
     try:
+        schema_current = False
         try:
             status = store.schema_status()
             if not status.initialized or status.pending_versions:
@@ -92,6 +93,7 @@ def doctor_report(
                     "run `steward db migrate`"
                 )
             else:
+                schema_current = True
                 messages.append(f"database schema version {status.applied_version} is current")
         except StoreMigrationError as exc:
             errors.append(str(exc))
@@ -116,6 +118,15 @@ def doctor_report(
             if repo.is_status_repo:
                 # Status repositories are report sinks; their CI is never probed.
                 messages.append(f"repo {repo.key}: status repository (CI probe skipped)")
+                if schema_current:
+                    try:
+                        for ticket in store.list_tickets(repo_key=repo.key):
+                            if ticket.kind not in {"status-report", "status-track"}:
+                                warnings.append(
+                                    f"ticket {ticket.work_key} ({ticket.status}) is orphaned on status repository"
+                                )
+                    except Exception as exc:
+                        warnings.append(f"repo {repo.key}: orphaned ticket scan failed: {exc}")
                 continue
             provider_cfg = next((p for p in config.providers if p.name == repo.provider), None)
             provider = provider_map.get(repo.provider)
@@ -141,6 +152,22 @@ def doctor_report(
                 messages.append(f"repo {repo.key}: probe completed")
             except Exception as exc:
                 errors.append(f"repo {repo.key}: probe failed: {exc}")
+        if config.status_reports and schema_current:
+            for entry in config.status_reports:
+                try:
+                    state = store.get_status_report_state(entry.alias) or {}
+                except Exception:
+                    state = {}
+                number = state.get("overview_issue_number")
+                if number:
+                    messages.append(
+                        f"status report {entry.alias}: overview issue #{number}, "
+                        f"last written {state.get('last_written_at') or 'never'}"
+                    )
+                else:
+                    messages.append(
+                        f"status report {entry.alias}: no overview issue yet (informational)"
+                    )
         all_observe_process = all(
             repo.mode == "observe" for repo in config.repos if not repo.is_status_repo
         ) and config.agent.sandbox == "process"
@@ -269,11 +296,22 @@ def cmd_status(args: argparse.Namespace) -> int:
                     file=sys.stderr,
                 )
                 return 1
+            all_tracks = store.list_all_status_track_state()
+            orphan_aliases = sorted(
+                {str(row["alias"]) for row in all_tracks if str(row["alias"]) not in aliases and row.get("state") == "open"}
+            )
             if args.json:
                 payload = []
                 for alias in aliases:
                     _fp, _body, data = build_alias_report(config, store, alias)
                     data["uncovered"] = uncovered_repositories(config, alias)
+                    state = store.get_status_report_state(alias) or {}
+                    data["retired_issues"] = state.get("retired_issues") or []
+                    data["orphaned_tracking_issues"] = [
+                        {"alias": row["alias"], "ticket_work_key": row["ticket_work_key"], "issue_number": row.get("issue_number")}
+                        for row in all_tracks
+                        if row.get("state") == "open" and (row["alias"] in orphan_aliases)
+                    ]
                     payload.append(data)
                 print(json.dumps(payload, indent=2, sort_keys=True))
                 return 0
@@ -286,6 +324,17 @@ def cmd_status(args: argparse.Namespace) -> int:
                 uncovered = uncovered_repositories(config, alias)
                 if uncovered:
                     print("uncovered (not in the issue body): " + ", ".join(uncovered))
+                state = store.get_status_report_state(alias) or {}
+                retired = state.get("retired_issues") or []
+                if retired:
+                    print("retired issues (manual cleanup): " + ", ".join(f"#{n}" for n in retired))
+            if orphan_aliases:
+                print("orphaned tracking issues (alias not configured; manual cleanup):")
+                for row in all_tracks:
+                    if str(row["alias"]) in orphan_aliases and row.get("state") == "open":
+                        print(
+                            f"- alias {row['alias']} ticket {row['ticket_work_key']} issue #{row.get('issue_number')}"
+                        )
             return 0
         finally:
             store.close()
@@ -505,13 +554,23 @@ def cmd_ticket_reset(args: argparse.Namespace) -> int:
                     if ticket.reset_generation != current:
                         print("ticket belongs to an earlier reset generation", file=sys.stderr)
                         return 1
+                def _logical_target(candidate):
+                    if candidate.kind == "status-report":
+                        return ("status-report", (candidate.payload or {}).get("alias"))
+                    if candidate.kind == "status-track":
+                        payload = candidate.payload or {}
+                        return ("status-track", payload.get("alias"), payload.get("token"))
+                    return None
+
                 active = []
                 for other in store.list_tickets(repo_key=ticket.repo_key):
                     if other.work_key == ticket.work_key:
                         continue
                     if other.status not in {"queued", "running", "waiting_ci", "retry_wait", "interrupted"}:
                         continue
-                    if reopen:
+                    if ticket.kind in {"status-report", "status-track"}:
+                        same_target = _logical_target(other) == _logical_target(ticket)
+                    elif reopen:
                         same_target = (
                             (other.kind == ticket.kind and other.number == ticket.number)
                             or (ticket.cr_number is not None and other.cr_number == ticket.cr_number)
@@ -591,7 +650,9 @@ def cmd_ticket_reset(args: argparse.Namespace) -> int:
                 for other in store.list_tickets(repo_key=ticket.repo_key):
                     if not other.notification_pending or other.status != "needs_human":
                         continue
-                    if reopen:
+                    if ticket.kind in {"status-report", "status-track"}:
+                        same_target = other.work_key == ticket.work_key
+                    elif reopen:
                         same_target = (
                             (other.kind == ticket.kind and other.number == ticket.number)
                             or (ticket.cr_number is not None and other.cr_number == ticket.cr_number)

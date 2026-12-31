@@ -4,6 +4,7 @@ import os
 import re
 import tempfile
 import time
+from datetime import datetime, timezone
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -1751,6 +1752,273 @@ class Publisher:
             )
         except Exception as exc:
             return self._classify_exception(exc, checkpointed=checkpointed)
+
+
+    # ------------------------------------------------------------------ status report
+
+    _STATUS_REPORT_MARKER_RE = re.compile(
+        r"<!--\s*steward:status-report\s+alias=(?P<alias>\S+)\s+seq=(?P<seq>\d+)\s+fp=(?P<fp>[0-9a-f]+)\s*-->"
+    )
+
+    def _status_bot_login(self) -> str:
+        try:
+            return str(self.provider.check_auth().login or "")
+        except ProviderError:
+            return ""
+
+    def finalize_status_report(self, ticket: Ticket) -> PublishResult:
+        """Publish the overview snapshot of one alias (spec 2026-12-31 §6.1)."""
+        try:
+            payload = ticket.payload or {}
+            alias = str(payload.get("alias") or "")
+            fingerprint = str(payload.get("fingerprint") or "")
+            seq = int(payload.get("seq") or 0)
+            snapshot = str(payload.get("snapshot") or "")
+            status_cfg = self.config.status_report(alias) if hasattr(self.config, "status_report") else None
+            if status_cfg is None:
+                return PublishResult(PublishOutcome.needs_human, "unknown status report alias")
+            stamp = float(payload.get("claimed_at") or time.time())
+            marker = f"<!-- steward:status-report alias={alias} seq={seq} fp={fingerprint[:16]} -->"
+            body = self._sanitize_text(snapshot, expected_marker=marker)
+            title = self._sanitize_text(status_cfg.issue_title, is_title=True)
+            validation = validate_write(
+                ValidationContext(
+                    operation="status-report",
+                    provider=self.provider,
+                    repo=self.repo,
+                    ref=self.ref,
+                    store=self.store,
+                    ticket=ticket,
+                    config=self.config,
+                    outbound_texts={"title": title, "body": body},
+                    now=stamp,
+                )
+            )
+            if not validation.ok:
+                return self._outcome_for_validation(validation.reasons)
+            bot = self._status_bot_login()
+
+            def _is_overview(issue: Issue) -> bool:
+                return (
+                    bool(bot)
+                    and issue.author.casefold() == bot.casefold()
+                    and not issue.is_pull_request
+                    and f"steward:status-report alias={alias} " in (issue.body or "")
+                )
+
+            def _marker_of(issue: Issue) -> tuple[int, str] | None:
+                match = self._STATUS_REPORT_MARKER_RE.search(issue.body or "")
+                if match is None or match.group("alias") != alias:
+                    return None
+                return int(match.group("seq")), match.group("fp")
+
+            state = self.store.get_status_report_state(alias) or {}
+            number = state.get("overview_issue_number")
+            live: Issue | None = None
+            if number is None:
+                try:
+                    candidates = [
+                        issue
+                        for issue in self.provider.list_open_issues(self.ref, state="all")
+                        if _is_overview(issue)
+                    ]
+                except ProviderError as exc:
+                    return PublishResult(
+                        PublishOutcome.needs_human,
+                        f"overview discovery failed: {type(exc).__name__}: {exc}",
+                    )
+                if len(candidates) > 1:
+                    return PublishResult(
+                        PublishOutcome.needs_human, "multiple overview issues carry the alias marker", number=None
+                    )
+                if candidates:
+                    live = candidates[0]
+                    number = int(live.number)
+                else:
+                    created = self.provider.create_issue(self.ref, title=title, body=body)
+                    number = int(created.number)
+                    self.store.complete_status_report(
+                        ticket.work_key,
+                        alias=alias,
+                        overview_issue_number=number,
+                        fingerprint=fingerprint,
+                        written_at=_iso_from_epoch(stamp),
+                    )
+                    return PublishResult(PublishOutcome.done, "overview issue created", number=number)
+            if live is None:
+                try:
+                    live = self.provider.get_issue(self.ref, int(number))
+                except ProviderError as exc:
+                    return PublishResult(
+                        PublishOutcome.needs_human,
+                        f"overview issue unreadable: {type(exc).__name__}: {exc}",
+                        number=int(number),
+                    )
+            if not _is_overview(live) or str(live.state or "open").lower() not in {"open", "opened"}:
+                return PublishResult(
+                    PublishOutcome.needs_human,
+                    "overview issue is not an open bot-authored marker issue",
+                    number=int(number),
+                )
+            remote = _marker_of(live)
+            if payload.get("recovery"):
+                if remote is None or remote[0] < seq:
+                    pass  # republish the payload snapshot with the ticket's sequence
+                elif remote[0] == seq:
+                    if remote[1] != fingerprint[:16]:
+                        return PublishResult(
+                            PublishOutcome.needs_human,
+                            "overview marker digest differs from the ticket snapshot",
+                            number=int(number),
+                        )
+                    self.store.complete_status_report(
+                        ticket.work_key,
+                        alias=alias,
+                        overview_issue_number=int(number),
+                        fingerprint=fingerprint,
+                        written_at=_iso_from_epoch(stamp),
+                    )
+                    return PublishResult(PublishOutcome.done, "overview already written", number=int(number))
+                else:
+                    return PublishResult(
+                        PublishOutcome.needs_human,
+                        "overview marker sequence is ahead of this ticket",
+                        number=int(number),
+                    )
+            elif remote is not None and remote[0] > seq:
+                return PublishResult(
+                    PublishOutcome.needs_human,
+                    "overview marker sequence is ahead of this ticket",
+                    number=int(number),
+                )
+            self.provider.update_issue_body(self.ref, int(number), body)
+            self.store.complete_status_report(
+                ticket.work_key,
+                alias=alias,
+                overview_issue_number=int(number),
+                fingerprint=fingerprint,
+                written_at=_iso_from_epoch(stamp),
+            )
+            return PublishResult(PublishOutcome.done, "overview issue updated", number=int(number))
+        except Exception as exc:
+            return self._classify_exception(exc, checkpointed=False)
+
+    def finalize_status_track(self, ticket: Ticket) -> PublishResult:
+        """Open or close one tracking issue (spec 2026-12-31 §6.2)."""
+        try:
+            payload = ticket.payload or {}
+            alias = str(payload.get("alias") or "")
+            target_key = str(payload.get("ticket_work_key") or "")
+            token = str(payload.get("token") or "")
+            operation = str(payload.get("operation") or "")
+            seq = int(payload.get("seq") or 0)
+            status_cfg = self.config.status_report(alias) if hasattr(self.config, "status_report") else None
+            if status_cfg is None:
+                return PublishResult(PublishOutcome.needs_human, "unknown status report alias")
+            stamp = float(payload.get("claimed_at") or time.time())
+            marker = f"<!-- steward:status-track ticket={token} alias={alias} seq={seq} -->"
+            if operation == "open":
+                title = self._sanitize_text(str(payload.get("title") or ""), is_title=True)
+                body = self._sanitize_text(str(payload.get("body") or ""), expected_marker=marker)
+                outbound = {"title": title, "body": body}
+            else:
+                title, body = "", ""
+                outbound = {}
+            validation = validate_write(
+                ValidationContext(
+                    operation="status-track",
+                    provider=self.provider,
+                    repo=self.repo,
+                    ref=self.ref,
+                    store=self.store,
+                    ticket=ticket,
+                    config=self.config,
+                    outbound_texts=outbound,
+                    now=stamp,
+                )
+            )
+            if not validation.ok:
+                return self._outcome_for_validation(validation.reasons)
+            bot = self._status_bot_login()
+
+            def _matches(issue: Issue, *, level: str = "seq") -> bool:
+                body_text = issue.body or ""
+                if not (
+                    bool(bot)
+                    and issue.author.casefold() == bot.casefold()
+                    and not issue.is_pull_request
+                ):
+                    return False
+                if level == "seq":
+                    return f"steward:status-track ticket={token} alias={alias} seq={seq}" in body_text
+                return f"steward:status-track ticket={token} alias={alias}" in body_text
+
+            if operation == "open":
+                issue_number = payload.get("issue_number")
+                if issue_number is None:
+                    try:
+                        candidates = [
+                            issue
+                            for issue in self.provider.list_open_issues(self.ref, state="all")
+                            if _matches(issue)
+                        ]
+                    except ProviderError as exc:
+                        return PublishResult(
+                            PublishOutcome.needs_human,
+                            f"tracking discovery failed: {type(exc).__name__}: {exc}",
+                        )
+                    if len(candidates) > 1:
+                        return PublishResult(PublishOutcome.needs_human, "multiple tracking issues carry the marker")
+                    if candidates:
+                        issue_number = int(candidates[0].number)
+                    else:
+                        created = self.provider.create_issue(self.ref, title=title, body=body)
+                        issue_number = int(created.number)
+                self.store.complete_status_track(
+                    ticket.work_key,
+                    ticket_work_key=target_key,
+                    alias=alias,
+                    status_repo_key=self.repo.key,
+                    state="open",
+                    issue_number=int(issue_number),
+                )
+                return PublishResult(PublishOutcome.done, "tracking issue open", number=int(issue_number))
+            if operation == "close":
+                row = self.store.get_status_track_state(target_key, alias) or {}
+                number = row.get("issue_number")
+                if number is not None:
+                    try:
+                        existing = self.provider.get_issue(self.ref, int(number))
+                    except ProviderError as exc:
+                        text = str(exc).lower()
+                        if "404" not in text and "not found" not in text:
+                            return PublishResult(
+                                PublishOutcome.needs_human,
+                                f"tracking issue unreadable: {type(exc).__name__}: {exc}",
+                                number=int(number),
+                            )
+                    else:
+                        if _matches(existing, level="token") and str(existing.state or "open").lower() in {"open", "opened"}:
+                            self.provider.close_issue(self.ref, int(number))
+                reason = str(payload.get("close_reason") or row.get("close_reason") or "resolved")
+                self.store.complete_status_track(
+                    ticket.work_key,
+                    ticket_work_key=target_key,
+                    alias=alias,
+                    status_repo_key=self.repo.key,
+                    state="closed",
+                    close_reason=reason,
+                )
+                return PublishResult(PublishOutcome.done, "tracking issue closed", number=number)
+            return PublishResult(PublishOutcome.needs_human, "unknown status-track operation")
+        except Exception as exc:
+            return self._classify_exception(exc, checkpointed=False)
+
+
+def _iso_from_epoch(epoch: float) -> str:
+    return (
+        datetime.fromtimestamp(epoch, timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
+    )
 
 
 __all__ = [

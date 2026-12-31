@@ -292,8 +292,10 @@ class GitLabProvider(SCMProvider):
     def get_default_branch(self, repo: RepoRef) -> str:
         return str(self.get_repo(repo).get("default_branch") or "main")
 
-    def list_open_issues(self, repo: RepoRef, *, label: str | None = None) -> list[Issue]:
-        params: dict[str, Any] = {"state": "opened"}
+    def list_open_issues(
+        self, repo: RepoRef, *, label: str | None = None, state: str = "open"
+    ) -> list[Issue]:
+        params: dict[str, Any] = {"state": "opened" if state == "open" else "all"}
         if label:
             params["labels"] = label
         raw = self._paginate(self._p(repo, "/issues"), params=params)
@@ -308,6 +310,18 @@ class GitLabProvider(SCMProvider):
 
     def get_issue(self, repo: RepoRef, number: int) -> Issue:
         return self._issue_from_json(self._request("GET", self._p(repo, f"/issues/{number}")).json())
+
+    def create_issue(self, repo: RepoRef, *, title: str, body: str) -> Issue:
+        data = self._request(
+            "POST", self._p(repo, "/issues"), json={"title": title, "description": body}
+        ).json()
+        return self._issue_from_json(data)
+
+    def update_issue_body(self, repo: RepoRef, number: int, body: str) -> None:
+        self._request("PUT", self._p(repo, f"/issues/{number}"), json={"description": body})
+
+    def close_issue(self, repo: RepoRef, number: int) -> None:
+        self._request("PUT", self._p(repo, f"/issues/{number}"), json={"state_event": "close"})
 
     def _comment_from_json(self, data: dict[str, Any]) -> Comment:
         author = data.get("author") or {}

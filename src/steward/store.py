@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import time
 import os
 import re
 import sqlite3
@@ -674,6 +675,15 @@ class Store:
         inserted = replace(ticket, id=int(new_id) if new_id is not None else ticket.id)
         return inserted
 
+    def insert_ticket(self, ticket: Ticket) -> Ticket:
+        """Insert a ticket directly (test and maintenance helper)."""
+        self._require_ready()
+        if not ticket.created_at:
+            now = utcnow()
+            ticket = replace(ticket, created_at=now, updated_at=ticket.updated_at or now)
+        with self.write_tx() as conn:
+            return self._insert_ticket(conn, ticket)
+
     def claim(self, ticket: Ticket) -> ClaimResult:
         self._require_ready()
         now = utcnow()
@@ -1224,6 +1234,371 @@ class Store:
         return recovered
 
     # ----------------------------------------------------------------------- runs
+    STATUS_KINDS = ("status-report", "status-track")
+    STATUS_ACTIVE = ("queued", "running", "retry_wait", "interrupted")
+
+    def ticket_is_current(self, ticket: Ticket) -> bool:
+        """Currency under this store's generation rules (spec 2026-12-31 §6.2)."""
+        if ticket.kind in self.STATUS_KINDS:
+            return ticket.reset_generation == self.current_reset_generation(
+                ticket.repo_key, ticket.kind, ticket.work_key
+            )
+        if ticket.cr_number is not None:
+            cr_gen = self.current_reset_generation(ticket.repo_key, "cr", str(ticket.cr_number))
+            if ticket.cr_reset_generation != cr_gen:
+                return False
+            if not ticket.tracking_only and ticket.kind in {"issue", "janitor", "security"}:
+                target = str(ticket.number or ticket.work_key)
+                if ticket.reset_generation != self.current_reset_generation(ticket.repo_key, ticket.kind, target):
+                    return False
+            return True
+        target = str(ticket.number or ticket.work_key)
+        return ticket.reset_generation == self.current_reset_generation(ticket.repo_key, ticket.kind, target)
+
+    def _status_blocking(self, ticket: Ticket) -> bool:
+        if ticket.kind not in self.STATUS_KINDS:
+            return False
+        if ticket.status in self.STATUS_ACTIVE:
+            return True
+        if ticket.status == "needs_human":
+            return self.ticket_is_current(ticket)
+        if ticket.status == "failed" and not ticket.retryable:
+            return self.ticket_is_current(ticket)
+        return False
+
+    def claim_status_report(
+        self,
+        *,
+        alias: str,
+        status_repo_key: str,
+        provider: str,
+        fingerprint: str,
+        snapshot: str,
+        now: float | None = None,
+    ) -> Ticket | None:
+        """Atomically sequence and claim one overview write; None when blocked."""
+        self._require_ready()
+        stamp_iso = utcnow()
+        stamp = time.time() if now is None else float(now)
+        lease = (datetime.now(timezone.utc) + timedelta(seconds=900)).isoformat(
+            timespec="microseconds"
+        ).replace("+00:00", "Z")
+        with self.write_tx() as conn:
+            row = conn.execute(
+                text("SELECT write_sequence FROM status_report_state WHERE alias = :alias"),
+                {"alias": alias},
+            ).mappings().first()
+            if row is None:
+                conn.execute(
+                    text(
+                        "INSERT INTO status_report_state (alias, status_repo_key) VALUES (:alias, :repo)"
+                    ),
+                    {"alias": alias, "repo": status_repo_key},
+                )
+                seq = 0
+            else:
+                seq = int(row["write_sequence"] or 0)
+            rows = conn.execute(
+                text("SELECT * FROM tickets WHERE kind = 'status-report' AND repo_key = :repo"),
+                {"repo": status_repo_key},
+            ).mappings().all()
+            for raw in rows:
+                existing = self._row_to_ticket(raw)
+                if (existing.payload or {}).get("alias") != alias:
+                    continue
+                if self._status_blocking(existing):
+                    return None
+            seq += 1
+            conn.execute(
+                text("UPDATE status_report_state SET write_sequence = :seq WHERE alias = :alias"),
+                {"seq": seq, "alias": alias},
+            )
+            ticket = Ticket(
+                work_key=f"status-report:{status_repo_key}:{alias}:s{seq}",
+                provider=provider,
+                repo_key=status_repo_key,
+                kind="status-report",
+                number=None,
+                status="running",
+                owner="status-pass",
+                lease_expires_at=lease,
+                payload={
+                    "alias": alias,
+                    "status_repo_key": status_repo_key,
+                    "seq": seq,
+                    "fingerprint": fingerprint,
+                    "snapshot": snapshot,
+                    "claimed_at": stamp,
+                },
+                created_at=stamp_iso,
+                updated_at=stamp_iso,
+            )
+            inserted = self._insert_ticket(conn, ticket)
+            return inserted
+
+    def complete_status_report(
+        self,
+        work_key: str,
+        *,
+        alias: str,
+        overview_issue_number: int | None,
+        fingerprint: str,
+        written_at: str,
+    ) -> None:
+        self._require_ready()
+        with self.write_tx() as conn:
+            conn.execute(
+                text(
+                    "UPDATE status_report_state SET overview_issue_number = :num, "
+                    "last_written_fingerprint = :fp, last_written_at = :at WHERE alias = :alias"
+                ),
+                {"num": overview_issue_number, "fp": fingerprint, "at": written_at, "alias": alias},
+            )
+            conn.execute(
+                text("UPDATE tickets SET status = 'done', updated_at = :at WHERE work_key = :wk"),
+                {"at": utcnow(), "wk": work_key},
+            )
+
+    def claim_status_track(
+        self,
+        *,
+        ticket_work_key: str,
+        alias: str,
+        status_repo_key: str,
+        provider: str,
+        token: str,
+        operation: str,
+        title: str = "",
+        body: str = "",
+        close_reason: str = "",
+    ) -> Ticket | None:
+        """Atomically sequence and claim one tracking open/close; None when blocked."""
+        self._require_ready()
+        now = utcnow()
+        lease = (datetime.now(timezone.utc) + timedelta(seconds=900)).isoformat(
+            timespec="microseconds"
+        ).replace("+00:00", "Z")
+        with self.write_tx() as conn:
+            row = conn.execute(
+                text(
+                    "SELECT sequence FROM status_track_state WHERE ticket_work_key = :twk AND alias = :alias"
+                ),
+                {"twk": ticket_work_key, "alias": alias},
+            ).mappings().first()
+            if row is None:
+                conn.execute(
+                    text(
+                        "INSERT INTO status_track_state (ticket_work_key, alias, status_repo_key, token, sequence) "
+                        "VALUES (:twk, :alias, :repo, :token, 0)"
+                    ),
+                    {"twk": ticket_work_key, "alias": alias, "repo": status_repo_key, "token": token},
+                )
+                seq = 0
+            else:
+                seq = int(row["sequence"] or 0)
+            rows = conn.execute(
+                text(
+                    "SELECT * FROM tickets WHERE kind = 'status-track' AND repo_key = :repo"
+                ),
+                {"repo": status_repo_key},
+            ).mappings().all()
+            for raw in rows:
+                existing = self._row_to_ticket(raw)
+                payload = existing.payload or {}
+                if payload.get("alias") != alias or payload.get("ticket_work_key") != ticket_work_key:
+                    continue
+                if self._status_blocking(existing):
+                    return None
+            seq += 1
+            conn.execute(
+                text(
+                    "UPDATE status_track_state SET sequence = :seq, status_repo_key = :repo "
+                    "WHERE ticket_work_key = :twk AND alias = :alias"
+                ),
+                {"seq": seq, "repo": status_repo_key, "twk": ticket_work_key, "alias": alias},
+            )
+            ticket = Ticket(
+                work_key=f"status-track:{status_repo_key}:{alias}:{token}:{operation}:s{seq}",
+                provider=provider,
+                repo_key=status_repo_key,
+                kind="status-track",
+                number=None,
+                status="running",
+                owner="status-pass",
+                lease_expires_at=lease,
+                payload={
+                    "alias": alias,
+                    "ticket_work_key": ticket_work_key,
+                    "token": token,
+                    "operation": operation,
+                    "seq": seq,
+                    "status_repo_key": status_repo_key,
+                    "issue_number": None,
+                    "title": title,
+                    "body": body,
+                    "close_reason": close_reason,
+                    "claimed_at": time.time(),
+                },
+                created_at=now,
+                updated_at=now,
+            )
+            return self._insert_ticket(conn, ticket)
+
+    def complete_status_track(
+        self,
+        work_key: str,
+        *,
+        ticket_work_key: str,
+        alias: str,
+        status_repo_key: str,
+        state: str,
+        issue_number: int | None = None,
+        close_reason: str | None = None,
+    ) -> None:
+        self._require_ready()
+        now = utcnow()
+        with self.write_tx() as conn:
+            if state == "open":
+                conn.execute(
+                    text(
+                        "UPDATE status_track_state SET state = 'open', issue_number = :num, "
+                        "status_repo_key = :repo, opened_at = :at, closed_at = NULL, close_reason = NULL "
+                        "WHERE ticket_work_key = :twk AND alias = :alias"
+                    ),
+                    {"num": issue_number, "repo": status_repo_key, "at": now, "twk": ticket_work_key, "alias": alias},
+                )
+            else:
+                conn.execute(
+                    text(
+                        "UPDATE status_track_state SET state = :state, close_reason = :reason, closed_at = :at "
+                        "WHERE ticket_work_key = :twk AND alias = :alias"
+                    ),
+                    {"state": state, "reason": close_reason, "at": now, "twk": ticket_work_key, "alias": alias},
+                )
+            conn.execute(
+                text("UPDATE tickets SET status = 'done', updated_at = :at WHERE work_key = :wk"),
+                {"at": now, "wk": work_key},
+            )
+
+    def get_status_report_state(self, alias: str) -> dict[str, Any] | None:
+        self._require_ready()
+        with self._read() as conn:
+            row = conn.execute(
+                text("SELECT * FROM status_report_state WHERE alias = :alias"), {"alias": alias}
+            ).mappings().first()
+        if row is None:
+            return None
+        data = dict(row)
+        try:
+            data["retired_issues"] = json.loads(data.get("retired_issues") or "[]")
+        except (TypeError, json.JSONDecodeError):
+            data["retired_issues"] = []
+        return data
+
+    def get_status_track_state(self, ticket_work_key: str, alias: str) -> dict[str, Any] | None:
+        self._require_ready()
+        with self._read() as conn:
+            row = conn.execute(
+                text(
+                    "SELECT * FROM status_track_state WHERE ticket_work_key = :twk AND alias = :alias"
+                ),
+                {"twk": ticket_work_key, "alias": alias},
+            ).mappings().first()
+        return dict(row) if row else None
+
+    def list_all_status_track_state(self) -> list[dict[str, Any]]:
+        self._require_ready()
+        with self._read() as conn:
+            rows = conn.execute(text("SELECT * FROM status_track_state ORDER BY alias, ticket_work_key")).mappings().all()
+        return [dict(r) for r in rows]
+
+    def list_status_track_state(self, alias: str) -> list[dict[str, Any]]:
+        self._require_ready()
+        with self._read() as conn:
+            rows = conn.execute(
+                text("SELECT * FROM status_track_state WHERE alias = :alias"), {"alias": alias}
+            ).mappings().all()
+        return [dict(r) for r in rows]
+
+    def set_human_close_check_at(self, alias: str, at: str) -> None:
+        self._require_ready()
+        with self.write_tx() as conn:
+            conn.execute(
+                text("UPDATE status_report_state SET last_human_close_check_at = :at WHERE alias = :alias"),
+                {"at": at, "alias": alias},
+            )
+
+    def mark_track_closed(
+        self, ticket_work_key: str, alias: str, *, state: str, reason: str
+    ) -> None:
+        self._require_ready()
+        with self.write_tx() as conn:
+            conn.execute(
+                text(
+                    "UPDATE status_track_state SET state = :state, close_reason = :reason, closed_at = :at "
+                    "WHERE ticket_work_key = :twk AND alias = :alias"
+                ),
+                {"state": state, "reason": reason, "at": utcnow(), "twk": ticket_work_key, "alias": alias},
+            )
+
+    def retarget_status_alias(self, alias: str, new_status_repo_key: str) -> str | None:
+        """Reset state and supersede the alias's old-repository tickets in one transaction.
+
+        Returns the old status repository key when a retarget happened.
+        """
+        self._require_ready()
+        old = None
+        with self.write_tx() as conn:
+            row = conn.execute(
+                text("SELECT status_repo_key, retired_issues FROM status_report_state WHERE alias = :alias"),
+                {"alias": alias},
+            ).mappings().first()
+            if row is None:
+                return None
+            old = str(row["status_repo_key"] or "")
+            if old == new_status_repo_key:
+                return None
+            retired = []
+            try:
+                retired = list(json.loads(row["retired_issues"] or "[]"))
+            except (TypeError, json.JSONDecodeError):
+                retired = []
+            for raw in conn.execute(
+                text("SELECT * FROM status_track_state WHERE alias = :alias"), {"alias": alias}
+            ).mappings().all():
+                if raw["issue_number"] is not None:
+                    retired.append(int(raw["issue_number"]))
+                conn.execute(
+                    text(
+                        "UPDATE status_track_state SET state = 'closed', close_reason = 'alias retargeted', "
+                        "closed_at = :at WHERE ticket_work_key = :twk AND alias = :alias"
+                    ),
+                    {"at": utcnow(), "twk": raw["ticket_work_key"], "alias": alias},
+                )
+            conn.execute(
+                text(
+                    "UPDATE status_report_state SET status_repo_key = :new, overview_issue_number = NULL, "
+                    "last_written_fingerprint = NULL, retired_issues = :retired WHERE alias = :alias"
+                ),
+                {"new": new_status_repo_key, "retired": json.dumps(retired), "alias": alias},
+            )
+            for raw in conn.execute(
+                text(
+                    "SELECT * FROM tickets WHERE kind IN ('status-report', 'status-track') "
+                    "AND repo_key = :old AND status IN ('queued', 'running', 'retry_wait', 'interrupted', "
+                    "'needs_human', 'failed')"
+                ),
+                {"old": old},
+            ).mappings().all():
+                ticket = self._row_to_ticket(raw)
+                if (ticket.payload or {}).get("alias") != alias:
+                    continue
+                conn.execute(
+                    text("UPDATE tickets SET status = 'superseded', updated_at = :at WHERE work_key = :wk"),
+                    {"at": utcnow(), "wk": ticket.work_key},
+                )
+        return old
+
     def get_repo_scan_state(self, repo_key: str) -> dict[str, Any] | None:
         self._require_ready()
         with self._read() as conn:

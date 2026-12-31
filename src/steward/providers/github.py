@@ -77,6 +77,12 @@ def _next_link(headers: Any) -> str | None:
     return match.group(1) if match else None
 
 
+def replace_issue_flag(issue: Issue) -> Issue:
+    from dataclasses import replace as _replace
+
+    return _replace(issue, is_pull_request=True)
+
+
 class GitHubProvider(SCMProvider):
     type_name = "github"
     capabilities = frozenset(
@@ -329,8 +335,10 @@ class GitHubProvider(SCMProvider):
     def get_default_branch(self, repo: RepoRef) -> str:
         return str(self.get_repo(repo).get("default_branch") or "main")
 
-    def list_open_issues(self, repo: RepoRef, *, label: str | None = None) -> list[Issue]:
-        params: dict[str, Any] = {"state": "open", "per_page": 100}
+    def list_open_issues(
+        self, repo: RepoRef, *, label: str | None = None, state: str = "open"
+    ) -> list[Issue]:
+        params: dict[str, Any] = {"state": "open" if state == "open" else "all", "per_page": 100}
         if label:
             params["labels"] = label
         raw = self._get_list(f"{self._repo_path(repo)}/issues", params=params)
@@ -345,7 +353,33 @@ class GitHubProvider(SCMProvider):
 
     def get_issue(self, repo: RepoRef, number: int) -> Issue:
         response = self._request("GET", f"{self._repo_path(repo)}/issues/{number}")
+        data = response.json()
+        issue = self._issue_from_json(data)
+        if isinstance(data, dict) and data.get("pull_request") is not None:
+            issue = replace_issue_flag(issue)
+        return issue
+
+    def create_issue(self, repo: RepoRef, *, title: str, body: str) -> Issue:
+        response = self._request(
+            "POST",
+            f"{self._repo_path(repo)}/issues",
+            json={"title": title, "body": body},
+        )
         return self._issue_from_json(response.json())
+
+    def update_issue_body(self, repo: RepoRef, number: int, body: str) -> None:
+        self._request(
+            "PATCH",
+            f"{self._repo_path(repo)}/issues/{number}",
+            json={"body": body},
+        )
+
+    def close_issue(self, repo: RepoRef, number: int) -> None:
+        self._request(
+            "PATCH",
+            f"{self._repo_path(repo)}/issues/{number}",
+            json={"state": "closed"},
+        )
 
     def _comment_from_json(self, data: dict[str, Any]) -> Comment:
         user = data.get("user") or {}

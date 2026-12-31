@@ -90,8 +90,20 @@ class SCMProvider(ABC):
     def get_default_branch(self, repo: RepoRef) -> str:
         raise ProviderUnsupported("get_default_branch unsupported")
 
-    def list_open_issues(self, repo: RepoRef, *, label: str | None = None) -> list[Issue]:
+    def list_open_issues(
+        self, repo: RepoRef, *, label: str | None = None, state: str = "open"
+    ) -> list[Issue]:
+        """Open (default) or all issues; pull requests are never returned."""
         raise ProviderUnsupported("list_open_issues unsupported")
+
+    def create_issue(self, repo: RepoRef, *, title: str, body: str) -> Issue:
+        raise ProviderUnsupported("create_issue unsupported")
+
+    def update_issue_body(self, repo: RepoRef, number: int, body: str) -> None:
+        raise ProviderUnsupported("update_issue_body unsupported")
+
+    def close_issue(self, repo: RepoRef, number: int) -> None:
+        raise ProviderUnsupported("close_issue unsupported")
 
     def get_issue(self, repo: RepoRef, number: int) -> Issue:
         raise ProviderUnsupported("get_issue unsupported")
