@@ -1,7 +1,7 @@
 # Steward Status Report — Design Spec
 
 **Date:** 2026-12-31
-**Revision:** 3 (revised after two review rounds; see Appendices B and C)
+**Revision:** 4 (revised after three review rounds; see Appendices B, C and D)
 **Status:** Proposed — awaiting owner approval
 **Depends on:** `docs/specs/2026-12-27-steward-design.md` (Revision 33), `docs/specs/2026-12-28-dependency-review-design.md` (Revision 1)
 
@@ -65,7 +65,7 @@ Validation rules (fail-closed, at load time):
 
 Validation warning (not an error): repositories that reference no alias and are not status repositories are listed in a load warning. `steward status` shows the same list.
 
-Alias retargeting: `status_report_state` (§5.1) remembers the `status_repo_key` it was created for. When an alias's status repository changes, the state row is reset at the start of the next status pass (`overview_issue_number` and `last_written_fingerprint` cleared, `write_sequence` kept) so no stale issue number is ever used against a different repository.
+Alias retargeting: `status_report_state` (§5.1) remembers the `status_repo_key` it was created for. When an alias's status repository changes, the start of the next status pass resets the state row (`overview_issue_number` and `last_written_fingerprint` cleared, `write_sequence` kept), supersedes in-flight `status-report` tickets whose `payload.status_repo_key` is the old repository, and marks `status_track_state` rows that reference the old repository as `closed` with the reason `alias retargeted`, so no stale issue number is ever used against a different repository and tracking issues are re-opened against the new repository when their tickets still need human now.
 
 ## 4. Status repositories
 
@@ -85,7 +85,7 @@ The report is rendered from the ticket store and three new state tables. It neve
 | Table | Columns | Purpose |
 |---|---|---|
 | `repo_scan_state` | `repo_key` PK, `last_scan_at`, `last_ok_at`, `last_error` | per-repository scan health |
-| `status_report_state` | `alias` PK, `status_repo_key`, `overview_issue_number` (nullable), `last_written_fingerprint` (nullable), `last_written_at` (nullable), `write_sequence` (default 0) | per-alias overview state |
+| `status_report_state` | `alias` PK, `status_repo_key`, `overview_issue_number` (nullable), `last_written_fingerprint` (nullable), `last_written_at` (nullable), `last_human_close_check_at` (nullable), `write_sequence` (default 0) | per-alias overview state; rows are upserted on first use |
 | `status_track_state` | (`ticket_work_key`, `alias`) PK, `status_repo_key`, `token`, `issue_number` (nullable), `state` (`open` / `closed` / `closed_by_human`), `opened_at`, `closed_at` | per-ticket tracking issue state |
 | `tickets` (new column) | `needs_human_reason` (nullable, at most 300 characters) | set on every transition into `needs_human` and every non-retryable `failed`, including transitions made by `reconcile.py` and `retro.py`; sanitized with all configured secrets; rendered as the kind when null |
 
@@ -93,10 +93,10 @@ The report is rendered from the ticket store and three new state tables. It neve
 
 Two atomic store methods replace generic claim/update for this feature, because `Store.claim` and `Store.update` each open their own transaction:
 
-- `claim_status_report(alias, status_repo_key, seq, fingerprint, work_key)`: inside one transaction, refuses when the alias has an active or current-generation terminal `status-report` ticket; otherwise inserts the ticket with the fingerprint, alias and `status_repo_key` in `payload`, and increments `write_sequence`.
+- `claim_status_report(alias, status_repo_key, fingerprint)`: inside one `write_tx()` on a single connection, upserts the `status_report_state` row, locks it (`SELECT … FOR UPDATE` on PostgreSQL), refuses when the alias has a **blocking** `status-report` ticket — one in `queued`, `running`, `retry_wait`, `interrupted`, or in `needs_human` or non-retryable `failed` at its own current reset generation — computes `seq = write_sequence + 1` itself, inserts the ticket with the work key `status-report:<status_repo_key>:<alias>:s<seq>` and the fingerprint, alias and `status_repo_key` in `payload`, and increments `write_sequence`. `done` and `superseded` tickets never block. Status work keys carry no reset-generation suffix: a new claim always has a fresh key at generation 0, and `steward ticket reset` makes an old `needs_human` ticket non-current through the watermark keyed by that ticket's own work key, exactly the store's existing mechanism.
 - `complete_status_ticket(work_key, *, state_updates)`: inside one transaction, applies the state-table update and marks the ticket `done`.
 
-`repo_scan_state` is written only by the writer-locked daemon's status pass (§6.5), never by `steward scan` (lock-free, read-only) and never by partial cycles. Error texts are sanitized with every configured secret collected from **all** instantiated providers (`active_secrets()` on each, which covers GitHub App installation tokens minted on a sibling provider), not provider tokens alone.
+`repo_scan_state` is written only by the writer-locked daemon's status pass (§6.5) from `ScanResult.errors_by_repo`, never by `steward scan` (lock-free, read-only) and never by partial cycles. Ticketless state writes (`repo_scan_state`, alias-retarget resets, `closed_by_human` marking, and non-`done` transitions) use `store.update` transactions of their own; only the claim and the `done` completion of a status ticket are paired with state changes in one transaction. Error texts are sanitized with every configured secret collected from **all** instantiated providers (`active_secrets()` on each, which covers GitHub App installation tokens minted on a sibling provider), not provider tokens alone.
 
 ### 5.2 Fingerprint and report body
 
@@ -124,7 +124,7 @@ Status reporting is a self-contained **status pass** that runs at the end of a f
 
 1. Compute the fingerprint. If it equals `last_written_fingerprint`, stop: no ticket.
 2. If `last_written_at` is within `min_interval_seconds`, stop: the write is deferred, not failed.
-3. Claim with the work key `status-report:<status_repo_key>:<alias>:s<seq>` where `seq` is `write_sequence + 1`; `claim_status_report` refuses the claim when the alias already has an active or current-generation terminal `status-report` ticket. A ticket that ended `needs_human` therefore blocks further overview writes until an operator resets it, exactly as for other kinds; `steward ticket reset` follows the store's existing semantics (the reset watermark is keyed by the ticket's work key, which makes the old ticket non-current and lets a new sequence claim).
+3. `claim_status_report` computes the next sequence and refuses the claim when the alias has a blocking ticket (§5.1). A ticket that ended `needs_human` therefore blocks further overview writes until an operator resets it; `steward ticket reset` keys the watermark by that ticket's work key, which makes the old ticket non-current and lets a new sequence claim. `cmd_ticket_reset`'s active-sibling guard must compare the logical target for tickets without a number — the alias for `status-report`, the token for `status-track` — instead of `number`, which is `None` for every status ticket and would otherwise let a ticket on one alias block resetting another's.
 4. Publish (`Publisher.finalize_status_report`):
    - `overview_issue_number` is taken from `status_report_state`. If null, the status repository's open issues are listed and exactly one **bot-authored, non-pull-request** issue carrying the alias marker is required: one → store its number; none → `create_issue`; more than one → `needs_human`. The number is written to state by `complete_status_ticket` when the ticket completes, or by the recovery step below.
    - With a number, `get_issue` must return an open, bot-authored, non-pull-request issue carrying the alias marker; otherwise `needs_human`. Then `update_issue_body`.
@@ -135,14 +135,14 @@ Single-writer exclusion is enforced by `WriterLock` / `pg_try_advisory_lock`, no
 
 ### 6.2 Tracking issues
 
-A ticket **needs human now** when it is not `tracking_only`, its status is `needs_human` or non-retryable `failed`, and it is current under the store's existing generation rules: a CR-bound ticket is current when `cr_reset_generation == current_reset_generation(repo_key, "cr", str(cr_number))` and, for parent kinds reset with `--reopen-closed-cr`, also `reset_generation == current_reset_generation(repo_key, kind, str(number))`; a non-CR ticket is current when `reset_generation == current_reset_generation(repo_key, kind, str(number or work_key))`. This is the same test the scanners use to decide whether a terminal ticket still suppresses work, exposed as a store helper `ticket_is_current(ticket)` so the two never diverge. A ticket that was reset is no longer current and therefore no longer needs human, although its old row keeps `needs_human` for audit.
+A ticket **needs human now** when its kind is not `status-report` or `status-track`, its status is `needs_human` or non-retryable `failed`, and it is current: `reset_generation == current_reset_generation(repo_key, kind, str(ticket.number or ticket.work_key))` using the store's own target-id derivation, and for CR-bound tickets also `cr_reset_generation == current_reset_generation(repo_key, "cr", str(cr_number))`. This is exposed as a store helper `ticket_is_current(ticket)` so the status pass never re-derives the rule. A ticket that was reset is no longer current and therefore no longer needs human, although its old row keeps `needs_human` for audit. `tracking_only` `ci-wait` tickets are listed in the overview's Needs human section (marked as CI wait) because they halt their change request, but never receive tracking issues: they are derived state, and the change request is what the operator acts on. The status pass only reads watermarks; it never advances them, and `--reopen-closed-cr` behaves as it does today for the parent ticket and its children.
 
-- **Open**: for every ticket that needs human now and has no `status_track_state` row in state `open` or `closed_by_human` for its alias, claim `status-track:<status_repo_key>:<alias>:<token>:open` (`token` = first 16 hex characters of the SHA-256 of the ticket's work key; the key carries `:r<gen>` when the generation is above zero, like every other kind). `create_issue` with the title and body of §6.3; `complete_status_ticket` records `issue_number` and `state=open`.
+- **Open**: for every ticket that needs human now and has no `status_track_state` row in state `open` or `closed_by_human` for its alias, claim `status-track:<status_repo_key>:<alias>:<token>:open` (`token` = first 16 hex characters of the SHA-256 of the ticket's work key). `create_issue` with the title and body of §6.3; `complete_status_ticket` records `issue_number` and `state=open`.
 - **Close**: for every row in state `open` whose ticket no longer needs human now, or whose repository no longer references the alias while the status repository is still configured, claim `status-track:<status_repo_key>:<alias>:<token>:close` and call `close_issue`; closing an already-closed issue is a success; the row becomes `closed`.
-- **Human decision**: at most once per `min_interval_seconds` per alias, the pass calls `get_issue` on each row in state `open`; an issue closed by a person while its ticket still needs human now marks the row `closed_by_human`. Neither discovery nor validation may reopen it; the overview still lists the item. (Steward never closes an issue itself without having claimed a close ticket, so a closed issue with an `open` row is a human decision.)
+- **Human decision**: at most once per `min_interval_seconds` per alias (tracked by `last_human_close_check_at`), the pass calls `get_issue` on each row in state `open`. An issue that is closed, bot-authored, not a pull request and carries the token marker, while its ticket still needs human now, marks the row `closed_by_human` with `closed_at` set. Neither discovery nor validation may reopen it; the overview still lists the item. A 404 (deleted issue) marks the row `closed` with the reason recorded in `steward status`; transient provider errors leave the row unchanged for the next check. (Steward never closes an issue itself without having claimed a close ticket, so a closed issue with an `open` row is a human decision.)
 - **Orphans**: if the alias or the status repository is removed from configuration, open tracking issues cannot be written to; `steward status` lists them for manual cleanup.
 - **Recovery**: an `interrupted` or `retry_wait` open with a null `issue_number` lists the status repository's open issues for bot-authored, non-pull-request issues carrying `<!-- steward:status-track ticket=<token> -->`: one → adopt its number and complete; more than one → `needs_human`; none → repeat `create_issue` with the same work key. An interrupted close is simply retried.
-- **Reset**: `steward ticket reset` on a `status-track` ticket follows the store's existing semantics; the generation suffix lets a new claim proceed and the old ticket no longer blocks.
+- **Reset**: `steward ticket reset` on a `status-track` ticket keys the watermark by that ticket's work key; the old ticket becomes non-current and a new claim (fresh key) proceeds.
 
 Creating an issue notifies the status repository's watchers; editing the overview body does not. That is why both mechanisms exist.
 
@@ -155,7 +155,7 @@ Creating an issue notifies the status repository's watchers; editing the overvie
 
 `validate_write` gains two operations. Both require that the target repository has `is_status_repo` and is in `draft-pr` mode, and that the alias exists.
 
-**`status-report`**: the ticket's sequence equals `status_report_state.write_sequence` — a lower sequence is `superseded`, never written; `min_interval_seconds` has elapsed or the ticket is a recovery retry; the issue number, when known, equals `overview_issue_number`; the outbound title and body pass `detect_secrets`; the Publisher applies the expected-marker assertion.
+**`status-report`**: the ticket's `payload.status_repo_key` equals the alias's configured status repository; the ticket's sequence equals `status_report_state.write_sequence` — a lower sequence produces a reason containing `stale` so the Publisher maps it to `superseded`, never written; `min_interval_seconds` has elapsed or the ticket is a recovery retry; the issue number, when known, equals `overview_issue_number`; the outbound title and body pass `detect_secrets`; the Publisher applies the expected-marker assertion.
 
 **`status-track`**: for open, the underlying ticket exists, belongs to a repository that references the alias, needs human now, and has no row in state `open` or `closed_by_human`; for close, the row is `open` and the ticket no longer needs human now or its repository no longer references the alias; when the issue number is known, `get_issue` shows a bot-authored, non-pull-request issue carrying the token marker. Bot-login comparisons are case-folded, as the adapters do.
 
@@ -163,7 +163,7 @@ Creating an issue notifies the status repository's watchers; editing the overvie
 
 ### 6.5 Status pass and recovery
 
-The pass runs in this order at the end of a full `run_once`: recover `interrupted` / `retry_wait` status tickets (§6.1 step 5, §6.2 recovery); write `repo_scan_state` from `ScanResult.errors_by_repo` and this cycle's ticket outcomes; run the overview step; run tracking open, close and human-close checks; complete tickets. Every state change goes through `claim_status_report` / `claim` and `complete_status_ticket`, never through separate transactions.
+The pass runs in this order at the end of a full `run_once`: reset retargeted aliases (§3) and supersede their in-flight tickets that still target the old repository; recover `interrupted` / `retry_wait` status tickets (§6.1 step 5, §6.2 recovery); write `repo_scan_state` from `ScanResult.errors_by_repo`; run the overview step; run tracking open, close and human-close checks. Each ticket completes through `complete_status_ticket` immediately after its own provider write, never in a batch at the end. `_reconcile_interrupted` and `_retry_pending_notifications` skip `status-report` and `status-track` tickets (and repositories with `is_status_repo` for label operations), so an interrupted status ticket is recovered only by this pass and never acquires a label notification.
 
 ### 6.6 Provider interface additions
 
@@ -235,7 +235,9 @@ Status repositories hold no secrets: bodies contain repository URLs, ticket kind
 16. A `tracking_only` `ci-wait` ticket never opens a tracking issue.
 17. A human-closed tracking issue is marked `closed_by_human` and not reopened; the overview still lists the item.
 18. Removing a repository's alias reference closes its tracking issue; retargeting an alias to another repository clears its state before any write.
-19. Status tickets never set `notification_pending`; `run_due_retry_wait` and `_resume_recovery_finalize` never touch them.
+19. Status tickets never set `notification_pending`; `run_due_retry_wait`, `_resume_recovery_finalize` and `_reconcile_interrupted` never touch them.
+19a. A `done` or `superseded` `status-report` ticket does not block the next sequence; a `needs_human` one does until `steward ticket reset`, after which a new sequence claims; a ticket on a second alias neither blocks nor is blocked by resetting the first.
+19b. A `tracking_only` `ci-wait` ticket in `needs_human` appears in the overview and opens no tracking issue; a retargeted alias supersedes its old-repository tickets and re-opens tracking issues on the new repository.
 20. `steward scan` and partial cycles never write `repo_scan_state`; a full cycle writes it from `errors_by_repo`.
 21. `steward status` prints the same sections as the issue body, exits 2 on an unknown alias, and performs no provider write.
 22. The three adapters implement the three methods; contract tests cover pull-request marking on GitHub and Gitea, idempotent close, and `ProviderAuthError` / `ProviderRateLimitError` / `ProviderError(404)`.
@@ -289,3 +291,18 @@ Content-hash work key replaced by sequence and fingerprint; tracking issues keye
 | secrets collected from one provider; flat scan errors | all providers' `active_secrets()`; `errors_by_repo` |
 | doctor and proxy checks broke for observe-only fleets with a status repository | excluded from `all_observe_process` |
 | alias retarget used a stale issue number | state reset on retarget |
+
+## Appendix D — Changes after review round 3 (Revision 3 → 4)
+
+| Finding | Correction |
+|---|---|
+| the blocking set was worded as "terminal", which includes `done` and `superseded` | blocking = active, or `needs_human` / non-retryable `failed` at the ticket's current generation; `done` and `superseded` never block |
+| reset-generation suffixes on `number=None` tickets break `Store.claim`, currency and `ticket reset` | status work keys carry no generation suffix; reset works through the watermark keyed by the ticket's own work key; new claims always use fresh keys |
+| `cmd_ticket_reset`'s active-sibling guard compared `number`, which is `None` for all status tickets | the guard compares the logical target (alias, token) for tickets without a number |
+| `_reconcile_interrupted` intercepted interrupted status tickets before the status pass | status kinds excluded there and in `_retry_pending_notifications` |
+| `ticket_is_current` re-derived currency and hid `tracking_only` tickets | uses the store's own target-id derivation; `tracking_only` tickets are listed in the overview but never open tracking issues |
+| human-close throttling had no persisted column | `last_human_close_check_at` in `status_report_state` |
+| human-close detection skipped ownership checks and error handling | bot-authored, non-pull-request, marker-verified; 404 closes the row, transient errors defer |
+| alias retarget left in-flight tickets and tracking rows on the old repository | retarget supersedes old-repository tickets, closes old tracking rows, and validation binds tickets to the alias's current repository |
+| `claim_status_report` left sequence and row creation to the caller | the method upserts and locks the state row, computes the sequence, and runs on one connection |
+| §6.5 batched completion and mixed scan-state sources | completion immediately after each write; scan state from `errors_by_repo` only |
